@@ -346,9 +346,24 @@ def first_missing_live_wait(legs: list[dict], ride_seconds: list[int],
                             schedule_by_route: dict[str, list[dict]],
                             start_at: datetime) -> tuple[str, str] | None:
     """Identify the first exact route/stop where ETA and headway cannot estimate wait."""
+    detail = first_missing_live_wait_detail(
+        legs, ride_seconds, walk_before_leg, eta_by_route, schedule_by_route, start_at,
+    )
+    return (detail["route"], detail["stop"]) if detail else None
+
+
+def first_missing_live_wait_detail(legs: list[dict], ride_seconds: list[int],
+                                   walk_before_leg: list[int],
+                                   eta_by_route: dict[str, tuple[list[dict], datetime]],
+                                   schedule_by_route: dict[str, list[dict]],
+                                   start_at: datetime) -> dict | None:
+    """Explain the first boarding point whose future wait cannot be predicted."""
+    if not legs or len(ride_seconds) != len(legs) or len(walk_before_leg) != len(legs):
+        return None
     at = start_at
     for index, leg in enumerate(legs):
-        at += timedelta(seconds=max(0, int(walk_before_leg[index])))
+        walk = max(0, int(walk_before_leg[index]))
+        at += timedelta(seconds=walk)
         route = str(leg["route_name"])
         direction = int(leg["direction"])
         board_uid = str(leg["board_stop_uid"])
@@ -358,7 +373,15 @@ def first_missing_live_wait(legs: list[dict], ride_seconds: list[int],
         periods = estimate_headway_wait(schedule_by_route.get(route, []), at, direction=direction)
         wait = _wait_from_live_etas(etas, at, periods, allow_recent_arrival=(index == 0))
         if wait is None:
-            return route, str(leg.get("board_stop", board_uid))
+            return {
+                "route": route,
+                "stop": str(leg.get("board_stop", board_uid)),
+                "reached_at": at,
+                "walk_seconds": walk,
+                "etas": tuple(etas),
+                "has_headway": bool(periods),
+                "is_transfer": index > 0,
+            }
         at += timedelta(seconds=wait[1] + max(0, int(ride_seconds[index])))
     return None
 

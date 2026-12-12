@@ -7,6 +7,7 @@ from urllib.parse import quote
 
 from .planner import (Connection, StaticEdge, Transfer, earliest_journey,
                       estimate_headway_wait, evaluate_live_path, first_missing_live_wait,
+                      first_missing_live_wait_detail,
                       find_live_eta, find_live_etas, haversine_m,
                       static_dijkstra, wait_for_bus_after_missed)
 from .repository import BusRepository
@@ -498,10 +499,24 @@ def run_plan(route_plan: list[str]) -> int:
     estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
     movement = sum(rides) + sum(walks)
     if estimate is None:
-        missing = first_missing_live_wait(legs, rides, walks, eta_by_route, schedules, start_at)
+        missing = first_missing_live_wait_detail(
+            legs, rides, walks, eta_by_route, schedules, start_at,
+        )
         print(f"\u79fb\u52d5\u6642\u9593\uff1a{movement // 60} \u5206 {movement % 60} \u79d2\uff08\u6b65\u884c {sum(walks)} \u79d2\uff1b\u516c\u8eca\u884c\u99db {sum(rides)} \u79d2\uff09")
         if missing:
-            print(f"\u7121\u6cd5\u8a08\u7b97\u5b8c\u6574\u62b5\u9054\u6642\u9593\uff1a{missing[0]}\uff0f{missing[1]} \u6c92\u6709\u53ef\u7528 ETA \u6216\u5df2\u5feb\u53d6\u73ed\u8ddd\u3002")
+            print(f"\u9810\u8a08\u5230\u9054\u4e0a\u8eca\u7ad9 {missing['stop']}\uff1a{missing['reached_at']:%H:%M:%S}\uff08\u8def\u7dda {missing['route']}\uff09")
+            if missing["etas"]:
+                eta_list = "\uff1b".join(f"{eta.arrival_at:%H:%M:%S}" for eta in missing["etas"])
+                passed = [eta for eta in missing["etas"] if eta.arrival_at < missing["reached_at"]]
+                if passed:
+                    last_eta = passed[-1]
+                    late_seconds = round((missing["reached_at"] - last_eta.arrival_at).total_seconds())
+                    print(f"\u7ad9\u9ede ETA \u5feb\u7167\u53ea\u5217\u51fa {eta_list}\uff1b\u6295\u5c04\u5230\u7ad9\u6642\u9019\u4e9b\u8eca\u90fd\u5df2\u904e\uff0c\u6700\u5f8c\u4e00\u73ed\u5df2\u904e {late_seconds // 60} \u5206 {late_seconds % 60} \u79d2\u3002")
+                    print("TDX \u9019\u6b21\u6c92\u6709\u56de\u50b3\u66f4\u5f8c\u73ed\u8eca ETA\uff0c\u4e14\u672c\u5730\u6c92\u6709\u53ef\u7528\u73ed\u8ddd\u5feb\u53d6\uff1b\u56e0\u6b64\u7121\u6cd5\u8a08\u7b97\u9019\u4e00\u6bb5\u5019\u8eca\u8207\u5b8c\u6574\u62b5\u9054\u6642\u9593\u3002")
+                else:
+                    print(f"\u672a\u4f7f\u7528\u7684 ETA \u8cc7\u6599\uff1a{eta_list}")
+            else:
+                print(f"\u7121\u6b64\u7ad9\u724c\u3001\u8def\u7dda\u8207\u65b9\u5411\u7684\u6709\u6548 ETA\uff1b\u4e14\u6c92\u6709\u53ef\u7528\u73ed\u8ddd\u5feb\u53d6\uff0c\u7121\u6cd5\u8a08\u7b97\u5019\u8eca\u3002")
         return 1
 
     total = int((estimate.arrival_at - start_at).total_seconds())
