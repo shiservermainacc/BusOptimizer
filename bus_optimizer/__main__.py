@@ -196,17 +196,16 @@ def run_plan(origin_query: str, destination_query: str, *,
              route_filter: list[str] | None = None,
              via_filter: list[str] | None = None,
              limit: int = 3) -> int:
-    """Score the best topology candidates using current ETA plus estimated movement."""
+    """Score candidates using one live ETA snapshot and static ride estimates."""
     repository = BusRepository()
     if not repository.search_stops(origin_query, limit=50):
-        print("找不到起點站牌；請先用 stops 確認站名。")
+        print("\u627e\u4e0d\u5230\u8d77\u9ede\u7ad9\u724c\uff1b\u8acb\u5148\u7528 stops \u78ba\u8a8d\u7ad9\u540d\u3002")
         return 1
     if not repository.search_stops(destination_query, limit=50):
-        print("找不到終點站牌；請先用 stops 確認站名。")
+        print("\u627e\u4e0d\u5230\u7d42\u9ede\u7ad9\u724c\uff1b\u8acb\u5148\u7528 stops \u78ba\u8a8d\u7ad9\u540d\u3002")
         return 1
 
-    # Keep candidates as the only source of route combinations; never let a
-    # graph path invent additional lines that the candidates command omits.
+    # Candidate generation remains delegated to the existing candidates logic.
     candidates = repository.find_static_candidates(
         origin_query, destination_query, max_transfers=1, limit=50,
     )
@@ -225,12 +224,12 @@ def run_plan(origin_query: str, destination_query: str, *,
                       if all(visits(candidate, query) for query in via_filter)]
     candidates = candidates[:max(1, min(limit, 10))]
     if not candidates:
-        print("候選中沒有符合指定路線／轉乘站的走法；可先用 candidates 檢查可行組合。")
+        print("\u5019\u9078\u4e2d\u6c92\u6709\u7b26\u5408\u6307\u5b9a\u8def\u7dda\uff0f\u8f49\u4e58\u7ad9\u7684\u8d70\u6cd5\uff1b\u53ef\u5148\u7528 candidates \u6aa2\u67e5\u53ef\u884c\u7d44\u5408\u3002")
         return 1
 
     client = TDXClient()
     if not client.configured:
-        print("plan 的即時候車估算需要 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET；請設定環境變數或 .env。")
+        print("plan \u7684\u5373\u6642\u5019\u8eca\u4f30\u7b97\u9700\u8981 TDX_CLIENT_ID \u8207 TDX_CLIENT_SECRET\uff1b\u8acb\u8a2d\u5b9a\u74b0\u5883\u8b8a\u6578\u6216 .env\u3002")
         return 2
     try:
         payload = client.get("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
@@ -238,10 +237,10 @@ def run_plan(origin_query: str, destination_query: str, *,
         code = exc.code
         detail = exc.read().decode("utf-8", errors="replace")[:240]
         exc.close()
-        print(f"TDX 即時 ETA 查詢失敗（HTTP {code}）：{detail or '無錯誤說明'}")
+        print(f"TDX \u5373\u6642 ETA \u67e5\u8a62\u5931\u6557\uff08HTTP {code}\uff09\uff1a{detail or '\u7121\u932f\u8aa4\u8aaa\u660e'}")
         return 1
     except Exception as exc:
-        print(f"TDX 即時 ETA 查詢失敗：{exc}")
+        print(f"TDX \u5373\u6642 ETA \u67e5\u8a62\u5931\u6557\uff1a{exc}")
         return 1
 
     fetched_at = datetime.now().astimezone()
@@ -251,16 +250,18 @@ def run_plan(origin_query: str, destination_query: str, *,
     )
     by_uid, edges, _ = _build_static_graph(repository)
     start_at = datetime.now().astimezone()
-    print(f"候選即時行程：{origin_query} → {destination_query}；出發 {start_at:%H:%M:%S}")
-    print("只評估 candidates 產生的路線；ETA 依該段 RouteUID、StopUID 與方向比對。")
-    print("行駛時間沿用座標估值（路徑倍率 1.35、平均 16 km/h、每站停靠 15 秒）；步行速度 1.2 m/s。")
+    print(f"\u5019\u9078\u5373\u6642\u884c\u7a0b\uff1a{origin_query} \u2192 {destination_query}\uff1b\u51fa\u767c {start_at:%H:%M:%S}")
+    print("\u53ea\u8a55\u4f30 candidates \u7522\u751f\u7684\u8def\u7dda\uff1bETA \u4f9d\u8a72\u6bb5 RouteUID\u3001StopUID \u8207\u65b9\u5411\u6bd4\u5c0d\u3002")
+    print("\u884c\u99db\u6642\u9593\u6cbf\u7528\u5ea7\u6a19\u4f30\u503c\uff08\u8def\u5f91\u500d\u7387 1.35\u3001\u5e73\u5747 16 km/h\u3001\u6bcf\u7ad9\u505c\u9760 15 \u79d2\uff09\uff1b\u6b65\u884c\u901f\u5ea6 1.2 m/s\u3002")
 
-    for index, candidate in enumerate(candidates, start=1):
+    scored = []
+    for candidate in candidates:
         legs = candidate["legs"]
-        route_chain = " → ".join(leg["route_name"] for leg in legs)
+        route_chain = " \u2192 ".join(leg["route_name"] for leg in legs)
         rides = [_ride_seconds_for_candidate(leg, edges) for leg in legs]
         if any(seconds is None for seconds in rides):
-            print(f"\n{index}. {route_chain}：本機站序／座標不足，無法估行駛時間。")
+            scored.append((None, candidate, route_chain, rides, [], None,
+                           "\u672c\u6a5f\u7ad9\u5e8f\uff0f\u5ea7\u6a19\u4e0d\u8db3\uff0c\u7121\u6cd5\u4f30\u884c\u99db\u6642\u9593\u3002"))
             continue
         walks = [0]
         for leg_index in range(1, len(legs)):
@@ -273,29 +274,44 @@ def run_plan(origin_query: str, destination_query: str, *,
             cached = repository.get_schedule(leg["route_name"])
             schedules[leg["route_name"]] = cached["rows"] if cached else []
         estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
-        movement = sum(rides) + sum(walks)
-        print(f"\n{index}. {route_chain}；轉乘 {candidate['transfers']} 次；"
-              f"移動估算 {movement // 60} 分 {movement % 60} 秒")
+        missing = None if estimate else first_missing_live_wait(
+            legs, rides, walks, eta_by_route, schedules, start_at,
+        )
+        scored.append((estimate, candidate, route_chain, rides, walks, missing, None))
+
+    # Rank complete forecasts by arrival; incomplete candidates follow without
+    # a fabricated total arrival time.
+    scored.sort(key=lambda item: (
+        item[0] is None,
+        item[0].arrival_at.timestamp() if item[0] is not None else float("inf"),
+    ))
+    for index, (estimate, candidate, route_chain, rides, walks, missing, error) in enumerate(scored, start=1):
+        legs = candidate["legs"]
+        movement = sum(seconds for seconds in rides if seconds is not None) + sum(walks)
+        print(f"\n{index}. {route_chain}\uff1b\u8f49\u4e58 {candidate['transfers']} \u6b21\uff1b"
+              f"\u79fb\u52d5\u4f30\u7b97 {movement // 60} \u5206 {movement % 60} \u79d2")
+        if error:
+            print(f"   {error}")
+            continue
         if estimate is None:
-            missing = first_missing_live_wait(legs, rides, walks, eta_by_route, schedules, start_at)
             if missing:
-                print(f"   無法計算完整抵達時間：{missing[0]}／{missing[1]} 沒有可用 ETA 或適用班距。")
+                print(f"   \u7121\u6cd5\u8a08\u7b97\u5b8c\u6574\u62b5\u9054\u6642\u9593\uff1a{missing[0]}\uff0f{missing[1]} \u6c92\u6709\u53ef\u7528 ETA \u6216\u9069\u7528\u73ed\u8ddd\u3002")
             for leg_index, leg in enumerate(legs):
-                direction = "去程" if leg["direction"] == 0 else "返程"
-                print(f"   {leg['route_name']} {direction}：{leg['board_stop']} → {leg['alight_stop']}；"
-                      f"行駛約 {rides[leg_index] // 60} 分")
+                direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
+                print(f"   {leg['route_name']} {direction}\uff1a{leg['board_stop']} \u2192 {leg['alight_stop']}\uff1b"
+                      f"\u884c\u99db\u7d04 {rides[leg_index] // 60} \u5206")
             continue
 
         elapsed = int((estimate.arrival_at - start_at).total_seconds())
-        print(f"   預計抵達 {estimate.arrival_at:%H:%M:%S}；總計 {elapsed // 60} 分 "
-              f"{elapsed % 60} 秒；候車期望 {estimate.wait_expected_seconds // 60} 分 "
-              f"{estimate.wait_expected_seconds % 60} 秒。")
+        print(f"   \u9810\u8a08\u62b5\u9054 {estimate.arrival_at:%H:%M:%S}\uff1b\u7e3d\u8a08 {elapsed // 60} \u5206 "
+              f"{elapsed % 60} \u79d2\uff1b\u5019\u8eca\u671f\u671b {estimate.wait_expected_seconds // 60} \u5206 "
+              f"{estimate.wait_expected_seconds % 60} \u79d2\u3002")
         for leg, detail in zip(legs, estimate.leg_details):
-            direction = "去程" if leg["direction"] == 0 else "返程"
-            print(f"   {detail['route_name']} {direction}：等 {detail['wait_expected_seconds'] // 60} 分 "
-                  f"{detail['wait_expected_seconds'] % 60} 秒 [{detail['wait_source']}]；"
-                  f"搭乘約 {detail['ride_seconds'] // 60} 分")
-    print("TDX ETA 為目前快照；行駛時間仍是座標估值。出發與轉乘方向皆由 candidate 站序確定。")
+            direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
+            print(f"   {detail['route_name']} {direction}\uff1a\u7b49 {detail['wait_expected_seconds'] // 60} \u5206 "
+                  f"{detail['wait_expected_seconds'] % 60} \u79d2 [{detail['wait_source']}]\uff1b"
+                  f"\u642d\u4e58\u7d04 {detail['ride_seconds'] // 60} \u5206")
+    print("TDX ETA \u662f\u672c\u6b21\u5feb\u7167\uff1b\u884c\u99db\u6642\u9593\u4ecd\u662f\u5ea7\u6a19\u4f30\u503c\uff0c\u65b9\u5411\u7531 candidates \u7ad9\u5e8f\u6c7a\u5b9a\u3002")
     return 0
 
 

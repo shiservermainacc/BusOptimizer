@@ -257,7 +257,7 @@ class PlannerTests(unittest.TestCase):
             }]})
             eta_rows.append({"RouteUID": route_uid, "RouteName": {"Zh_tw": route},
                              "StopUID": stop_uid, "Direction": 0, "StopStatus": 0,
-                             "EstimateTime": 120})
+                             "EstimateTime": {"284": 360, "611": 60, "207": 180}[route]})
 
         class FakeRepository:
             def search_stops(self, query, limit=50):
@@ -283,7 +283,10 @@ class PlannerTests(unittest.TestCase):
         fake_client.get.assert_called_once_with("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
         for route in ("284", "611", "207"):
             self.assertIn(route, output.getvalue())
-        self.assertEqual(output.getvalue().count("預計抵達"), 3)
+        self.assertEqual(output.getvalue().count("\u9810\u8a08\u62b5\u9054"), 3)
+        ordered = [output.getvalue().index(f"\n{rank}. {route}")
+                   for rank, route in enumerate(("611", "207", "284"), start=1)]
+        self.assertEqual(ordered, sorted(ordered))
 
 
 if __name__ == "__main__":
