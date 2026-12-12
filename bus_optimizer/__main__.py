@@ -229,7 +229,8 @@ def _attach_candidate_route_patterns(repository: BusRepository, candidate: dict)
 def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
              route_filter: list[str] | None = None,
              via_filter: list[str] | None = None,
-             limit: int = 3) -> int:
+             limit: int = 3,
+             complete_only: bool = False) -> int:
     """Score candidates using one live ETA snapshot and static ride estimates."""
     repository = BusRepository()
     if not repository.search_stops(origin_query, limit=50):
@@ -390,6 +391,13 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
         item[0].arrival_at.timestamp() if item[0] is not None else float("inf"),
         item[8],
     ))
+    incomplete_count = sum(item[0] is None for item in scored)
+    if complete_only:
+        scored = [item for item in scored if item[0] is not None]
+        print(f"\u5b8c\u6574\u5019\u8eca\u6642\u9593\u65b9\u6848 {len(scored)} \u689d\uff1b\u5df2\u96b1\u85cf {incomplete_count} \u689d ETA/\u73ed\u8ddd\u8cc7\u6599\u4e0d\u8db3\u7684\u5019\u9078\u3002")
+        if not scored:
+            print("\u6c92\u6709\u5019\u9078\u80fd\u4f9d\u5373\u6642 ETA \u6216\u53ef\u7528\u73ed\u8ddd\u5b8c\u6574\u8a08\u7b97\u62b5\u9054\u6642\u9593\u3002")
+            return 1
     shown = scored[:max(1, min(limit, 50))]
     for index, (estimate, candidate, route_chain, rides, walks, missing, error,
                 upstream, movement) in enumerate(shown, start=1):
@@ -936,10 +944,12 @@ def run_live_eta(stop_query: str, requested_routes: list[str],
 def run_live_plan(origin_query: str, destination_query: str, *,
                  route_filter: list[str] | None = None,
                  via_filter: list[str] | None = None,
-                 limit: int = 3) -> int:
+                 limit: int = 3,
+                 complete_only: bool = False) -> int:
     return _run_candidate_live_plan(origin_query, destination_query,
                                     route_filter=route_filter,
-                                    via_filter=via_filter, limit=limit)
+                                    via_filter=via_filter, limit=limit,
+                                    complete_only=complete_only)
 
 
 def run_schedule(route_name: str, *, refresh: bool = False) -> int:
@@ -1068,6 +1078,9 @@ def main() -> int:
                         help="限制 live 經過的轉乘站；可重複輸入")
     parser.add_argument("--alternatives", type=int, default=50,
                         help="live 顯示幾個 candidates 方案（預設 50，上限 50）")
+    parser.add_argument("--eta-only", "--complete-only", dest="complete_only",
+                        action="store_true",
+                        help="live 只顯示 ETA 或班距足以完整計算抵達時間的候選")
     args = parser.parse_args()
     if args.command == "check":
         return run_check()
@@ -1098,6 +1111,8 @@ def main() -> int:
             parser.error("plan infers direction from stop order; do not pass --direction.")
         if args.route_filter or args.via_filter:
             parser.error("plan route and transfer stops are specified positionally; --route/--via apply to live only.")
+        if args.complete_only:
+            parser.error("--eta-only/--complete-only only applies to live.")
         return run_plan(args.query)
     if args.command == "live":
         if len(args.query) != 2:
@@ -1107,7 +1122,8 @@ def main() -> int:
         if args.direction:
             parser.error("live 會依 candidates 每段路線的站序自動決定方向，不接受 --direction。")
         return run_live_plan(args.query[0], args.query[1], route_filter=args.route_filter,
-                             via_filter=args.via_filter, limit=args.alternatives)
+                             via_filter=args.via_filter, limit=args.alternatives,
+                             complete_only=args.complete_only)
     if args.command == "schedule":
         if len(args.query) != 1:
             parser.error("schedule 需要一個路線名稱或路線編號，例如：schedule 284")

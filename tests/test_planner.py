@@ -426,7 +426,7 @@ class PlannerTests(unittest.TestCase):
         self.assertIn("Upstream", output.getvalue())
         self.assertIn("missed_then_upstream_projected_eta", output.getvalue())
 
-    def test_live_candidate_plan_uses_static_cutoff_and_one_citywide_eta_call(self):
+    def test_live_candidate_plan_uses_static_cutoff_eta_filter_and_one_citywide_call(self):
         candidates = []
         eta_rows = []
         for route, route_uid, stop_uid, seconds in (("284", "R284", "S284", 360),
@@ -469,6 +469,22 @@ class PlannerTests(unittest.TestCase):
         ordered = [output.getvalue().index(f"\n{rank}. {route}")
                    for rank, route in enumerate(("611", "284"), start=1)]
         self.assertEqual(ordered, sorted(ordered))
+
+        fake_client.get.return_value = [eta_rows[1]]
+        complete_output = StringIO()
+        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
+                with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
+                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate",
+                               side_effect=lambda leg, _edges: {
+                                   "611": 300, "284": 600, "207": 5_000,
+                               }[leg["route_name"]]):
+                        with redirect_stdout(complete_output):
+                            result = _run_candidate_live_plan("Start", "End", complete_only=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(fake_client.get.call_count, 2)
+        self.assertIn("完整候車時間方案 1 條", complete_output.getvalue())
+        self.assertNotIn("\n2. 284", complete_output.getvalue())
 
 
 if __name__ == "__main__":
