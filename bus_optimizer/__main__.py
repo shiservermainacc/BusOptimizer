@@ -15,6 +15,10 @@ from .sync import sync_static_data
 from .tdx import TDXClient
 
 
+LIVE_STATIC_EXTRA_FACTOR = 0.35
+LIVE_STATIC_MIN_EXTRA_SECONDS = 5 * 60
+
+
 def run_check() -> int:
     client = TDXClient()
     if not client.configured:
@@ -193,6 +197,35 @@ def _build_static_graph(repository: BusRepository):
     return by_uid, edges, walk_pairs
 
 
+def _attach_candidate_route_patterns(repository: BusRepository, candidate: dict) -> dict:
+    """Copy candidates and attach directed stop patterns for upstream ETA search."""
+    prepared = {**candidate, "legs": [dict(leg) for leg in candidate["legs"]]}
+    patterns_by_route: dict[str, list[dict]] = {}
+    for leg in prepared["legs"]:
+        route = str(leg["route_name"])
+        if route not in patterns_by_route:
+            route_directions = getattr(repository, "route_directions", None)
+            patterns_by_route[route] = route_directions(route) if route_directions else []
+        matches = [pattern for pattern in patterns_by_route[route]
+                   if int(pattern["direction"]) == int(leg["direction"])
+                   and (not leg.get("route_uid") or str(pattern["route_uid"]) == str(leg["route_uid"]))
+                   and (not leg.get("subroute_uid") or str(pattern["subroute_uid"]) == str(leg["subroute_uid"]))]
+        for pattern in matches:
+            board_indexes = [index for index, stop in enumerate(pattern["stops"])
+                             if str(stop.get("stop_uid") or "") == str(leg["board_stop_uid"])]
+            alight_indexes = [index for index, stop in enumerate(pattern["stops"])
+                              if str(stop.get("stop_uid") or "") == str(leg["alight_stop_uid"])]
+            valid_indexes = [(board, alight) for board in board_indexes for alight in alight_indexes
+                             if alight > board]
+            if not valid_indexes:
+                continue
+            board_index, _ = valid_indexes[0]
+            leg["_pattern_stops"] = pattern["stops"]
+            leg["_board_pattern_index"] = board_index
+            break
+    return prepared
+
+
 def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
              route_filter: list[str] | None = None,
              via_filter: list[str] | None = None,
@@ -223,14 +256,43 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
             return any(needle in str(name).casefold() for name in names)
         candidates = [candidate for candidate in candidates
                       if all(visits(candidate, query) for query in via_filter)]
-    candidates = candidates[:max(1, min(limit, 50))]
     if not candidates:
         print("\u5019\u9078\u4e2d\u6c92\u6709\u7b26\u5408\u6307\u5b9a\u8def\u7dda\uff0f\u8f49\u4e58\u7ad9\u7684\u8d70\u6cd5\uff1b\u53ef\u5148\u7528 candidates \u6aa2\u67e5\u53ef\u884c\u7d44\u5408\u3002")
         return 1
 
+    by_uid, edges, _ = _build_static_graph(repository)
+    prepared = [_attach_candidate_route_patterns(repository, candidate)
+                for candidate in candidates]
+    movement_options = []
+    static_unavailable = 0
+    for candidate in prepared:
+        legs = candidate["legs"]
+        rides = [_ride_seconds_for_candidate(leg, edges) for leg in legs]
+        if any(seconds is None for seconds in rides):
+            static_unavailable += 1
+            continue
+        walks = [0]
+        for leg_index in range(1, len(legs)):
+            walks.append(_walk_seconds_between_stops(
+                by_uid.get(legs[leg_index - 1]["alight_stop_uid"]),
+                by_uid.get(legs[leg_index]["board_stop_uid"]),
+            ))
+        movement_options.append((sum(rides) + sum(walks), candidate, rides, walks))
+    if not movement_options:
+        print("\u5019\u9078\u8def\u7dda\u90fd\u7f3a\u5c11\u53ef\u7528\u8def\u6bb5\u5ea7\u6a19\uff0c\u7121\u6cd5\u8a08\u7b97\u975c\u614b\u79fb\u52d5\u6642\u9593\u3002\u8acb\u5148\u91cd\u65b0\u540c\u6b65\u975c\u614b\u8cc7\u6599\u3002")
+        return 1
+    fastest_static = min(item[0] for item in movement_options)
+    static_cutoff = fastest_static + max(
+        LIVE_STATIC_MIN_EXTRA_SECONDS,
+        round(fastest_static * LIVE_STATIC_EXTRA_FACTOR),
+    )
+    retained = [item for item in movement_options if item[0] <= static_cutoff]
+    if not retained:
+        retained = [min(movement_options, key=lambda item: item[0])]
+
     client = TDXClient()
     if not client.configured:
-        print("plan \u7684\u5373\u6642\u5019\u8eca\u4f30\u7b97\u9700\u8981 TDX_CLIENT_ID \u8207 TDX_CLIENT_SECRET\uff1b\u8acb\u8a2d\u5b9a\u74b0\u5883\u8b8a\u6578\u6216 .env\u3002")
+        print("live \u7684\u5373\u6642\u5019\u8eca\u4f30\u7b97\u9700\u8981 TDX_CLIENT_ID \u8207 TDX_CLIENT_SECRET\uff1b\u8acb\u8a2d\u5b9a\u74b0\u5883\u8b8a\u6578\u6216 .env\u3002")
         return 2
     try:
         payload = client.get("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
@@ -247,13 +309,13 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
     fetched_at = datetime.now().astimezone()
     rows = payload if isinstance(payload, list) else [payload]
     eta_by_route = _index_citywide_eta(
-        [row for row in rows if isinstance(row, dict)], candidates, fetched_at,
+        [row for row in rows if isinstance(row, dict)],
+        [candidate for _, candidate, _, _ in retained], fetched_at,
     )
-    by_uid, edges, _ = _build_static_graph(repository)
     start_at = datetime.now().astimezone()
     boarding_points = {
         (str(leg.get("route_uid") or ""), str(leg["board_stop_uid"]), int(leg["direction"]), str(leg["route_name"]))
-        for candidate in candidates for leg in candidate["legs"]
+        for _, candidate, _, _ in retained for leg in candidate["legs"]
     }
     eta_coverage = 0
     for route_uid, stop_uid, direction, route_name in boarding_points:
@@ -262,46 +324,90 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
                                       route_uid=route_uid or None):
             eta_coverage += 1
     print(f"\u5019\u9078\u5373\u6642\u884c\u7a0b\uff1a{origin_query} \u2192 {destination_query}\uff1b\u51fa\u767c {start_at:%H:%M:%S}")
-    print(f"\u5019\u9078 {len(candidates)} \u689d\uff1b\u53ef\u7528 ETA \u7684\u4e0a\u8eca\u7ad9 {eta_coverage}/{len(boarding_points)} \u7d44\uff08\u4e00\u6b21\u53f0\u5317\u5168\u5e02\u6279\u6b21\uff09\u3002")
+    print(f"\u5019\u9078 {len(candidates)} \u689d\uff1b\u975c\u614b\u9580\u6abb\u4fdd\u7559 {len(retained)}/{len(movement_options)} \u689d\uff1b"
+          f"\u79fb\u52d5\u4e0b\u9650 {fastest_static // 60}\u5206{fastest_static % 60:02d}\u79d2\uff0c"
+          f"\u622a\u6b62 {static_cutoff // 60}\u5206{static_cutoff % 60:02d}\u79d2\uff08\u6700\u5c11\u591a 5 \u5206\u6216 35%\uff09\u3002")
+    if static_unavailable:
+        print(f"{static_unavailable} \u689d\u5019\u9078\u56e0\u975c\u614b\u8def\u6bb5\u7121\u6cd5\u4f30\u6642\u800c\u7565\u904e\u3002")
+    print(f"\u53ef\u7528 ETA \u7684\u4e0a\u8eca\u7ad9 {eta_coverage}/{len(boarding_points)} \u7d44\uff08\u4e00\u6b21\u53f0\u5317\u5168\u5e02\u6279\u6b21\uff09\u3002")
     print("\u53ea\u8a55\u4f30 candidates \u7522\u751f\u7684\u8def\u7dda\uff1bETA \u4f9d\u8a72\u6bb5 RouteUID\u3001StopUID \u8207\u65b9\u5411\u6bd4\u5c0d\u3002")
     print("\u884c\u99db\u6642\u9593\u6cbf\u7528\u5ea7\u6a19\u4f30\u503c\uff08\u8def\u5f91\u500d\u7387 1.35\u3001\u5e73\u5747 16 km/h\u3001\u6bcf\u7ad9\u505c\u9760 15 \u79d2\uff09\uff1b\u6b65\u884c\u901f\u5ea6 1.2 m/s\u3002")
 
+    schedule_cache: dict[str, list[dict]] = {}
+    for _, candidate, _, _ in retained:
+        for leg in candidate["legs"]:
+            route = leg["route_name"]
+            if route not in schedule_cache:
+                cached = repository.get_schedule(route)
+                schedule_cache[route] = cached["rows"] if cached else []
+
     scored = []
-    for candidate in candidates:
+    for movement, candidate, rides, walks in retained:
         legs = candidate["legs"]
         route_chain = " \u2192 ".join(leg["route_name"] for leg in legs)
-        rides = [_ride_seconds_for_candidate(leg, edges) for leg in legs]
-        if any(seconds is None for seconds in rides):
-            scored.append((None, candidate, route_chain, rides, [], None,
-                           "\u672c\u6a5f\u7ad9\u5e8f\uff0f\u5ea7\u6a19\u4e0d\u8db3\uff0c\u7121\u6cd5\u4f30\u884c\u99db\u6642\u9593\u3002"))
-            continue
-        walks = [0]
-        for leg_index in range(1, len(legs)):
-            walks.append(_walk_seconds_between_stops(
-                by_uid.get(legs[leg_index - 1]["alight_stop_uid"]),
-                by_uid.get(legs[leg_index]["board_stop_uid"]),
-            ))
-        schedules = {}
-        for leg in legs:
-            cached = repository.get_schedule(leg["route_name"])
-            schedules[leg["route_name"]] = cached["rows"] if cached else []
-        estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
+        local_eta = {route: (list(snapshot[0]), snapshot[1])
+                     for route, snapshot in eta_by_route.items()}
+        upstream = None
+        if len(legs) > 1:
+            prefix = evaluate_live_path(
+                legs[:1], rides[:1], walks[:1], local_eta, schedule_cache, start_at,
+            )
+            if prefix is None:
+                upstream = {"checked": [], "projected": None,
+                            "transfer_arrival": None, "prefix_missing": True}
+            else:
+                transfer_arrival = prefix.arrival_at + timedelta(seconds=walks[1])
+                leg = legs[1]
+                snapshot = local_eta.get(leg["route_name"])
+                direct = find_live_etas(
+                    snapshot[0], leg["board_stop_uid"], leg["direction"], snapshot[1],
+                    route_uid=leg.get("route_uid"),
+                ) if snapshot else []
+                if not any(eta.arrival_at >= transfer_arrival for eta in direct):
+                    if snapshot and leg.get("_pattern_stops"):
+                        projected, checked = _search_upstream_eta(
+                            leg, snapshot[0], snapshot[1], transfer_arrival,
+                        )
+                        upstream = {"checked": checked, "projected": projected,
+                                    "transfer_arrival": transfer_arrival}
+                        if projected:
+                            snapshot[0].append(projected)
+                    else:
+                        upstream = {"checked": [], "projected": None,
+                                    "transfer_arrival": transfer_arrival,
+                                    "no_pattern": True}
+        estimate = evaluate_live_path(legs, rides, walks, local_eta, schedule_cache, start_at)
         missing = None if estimate else first_missing_live_wait(
-            legs, rides, walks, eta_by_route, schedules, start_at,
+            legs, rides, walks, local_eta, schedule_cache, start_at,
         )
-        scored.append((estimate, candidate, route_chain, rides, walks, missing, None))
+        scored.append((estimate, candidate, route_chain, rides, walks, missing,
+                       None, upstream, movement))
 
     # Rank complete forecasts by arrival; incomplete candidates follow without
     # a fabricated total arrival time.
     scored.sort(key=lambda item: (
         item[0] is None,
         item[0].arrival_at.timestamp() if item[0] is not None else float("inf"),
+        item[8],
     ))
-    for index, (estimate, candidate, route_chain, rides, walks, missing, error) in enumerate(scored, start=1):
+    shown = scored[:max(1, min(limit, 50))]
+    for index, (estimate, candidate, route_chain, rides, walks, missing, error,
+                upstream, movement) in enumerate(shown, start=1):
         legs = candidate["legs"]
-        movement = sum(seconds for seconds in rides if seconds is not None) + sum(walks)
         print(f"\n{index}. {route_chain}\uff1b\u8f49\u4e58 {candidate['transfers']} \u6b21\uff1b"
               f"\u79fb\u52d5\u4f30\u7b97 {movement // 60} \u5206 {movement % 60} \u79d2")
+        if upstream:
+            if upstream.get("projected"):
+                source = upstream["projected"]
+                projected_at = datetime.fromisoformat(source["DataTime"]) + timedelta(seconds=source["EstimateTime"])
+                print(f"   \u8f49\u4e58\u4e0a\u6e38 ETA \u88dc\u4f30\uff1a{source['_ProjectedFromStop']} \u2192 {legs[1]['board_stop']}"
+                      f"\uff1b\u6295\u5c04 {projected_at:%H:%M:%S}\uff1b\u641c\u67e5 {len(upstream['checked'])} \u7ad9")
+            elif upstream.get("prefix_missing"):
+                print("   \u672a\u641c\u4e0a\u6e38 ETA\uff1a\u7b2c\u4e00\u6bb5\u884c\u7a0b\u7121\u6cd5\u63a8\u4f30\u5230\u7ad9\u6642\u9593\u3002")
+            elif upstream.get("no_pattern"):
+                print("   \u672a\u641c\u4e0a\u6e38 ETA\uff1a\u7121\u6cd5\u5c0d\u61c9\u5230\u8def\u7dda\u65b9\u5411\u7ad9\u5e8f\u3002")
+            elif upstream.get("checked"):
+                print(f"   \u4e0a\u6e38 ETA \u6c92\u6709\u53ef\u8d95\u4e0a\u7684\u73ed\u8eca\uff1b\u5df2\u6aa2\u67e5 {len(upstream['checked'])} \u7ad9\u3002")
         if error:
             print(f"   {error}")
             continue
@@ -327,6 +433,7 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
                 selected = detail.get("selected_eta")
                 selected_text = f" {selected.arrival_at:%H:%M:%S}" if selected else ""
                 print(f"      預估到達時已錯過 {detail['missed_buses']} 班 ETA；改搭下一班可趕上的車{selected_text}")
+    print(f"\n\u5df2\u8a55\u5206 {len(scored)} \u689d\u7b26\u5408\u975c\u614b\u9580\u6abb\u7684\u5019\u9078\uff1b\u986f\u793a {len(shown)} \u689d\u3002")
     print("TDX ETA \u662f\u672c\u6b21\u5feb\u7167\uff1b\u884c\u99db\u6642\u9593\u4ecd\u662f\u5ea7\u6a19\u4f30\u503c\uff0c\u65b9\u5411\u7531 candidates \u7ad9\u5e8f\u6c7a\u5b9a\u3002")
     return 0
 

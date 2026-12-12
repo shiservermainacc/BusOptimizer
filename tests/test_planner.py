@@ -371,7 +371,62 @@ class PlannerTests(unittest.TestCase):
         self.assertIn("missed_then_live_eta", output.getvalue())
         self.assertNotIn("candidates", output.getvalue())
 
-    def test_live_candidate_plan_uses_one_citywide_eta_call(self):
+    def test_live_candidate_plan_projects_transfer_eta_from_upstream_stop(self):
+        now = datetime.now().astimezone()
+        candidates = [{
+            "transfers": 1,
+            "legs": [
+                {"route_name": "First", "route_uid": "R1", "subroute_uid": "S1",
+                 "direction": 0, "board_stop_uid": "START", "alight_stop_uid": "MID",
+                 "board_stop": "Start", "alight_stop": "Mid", "stops": 1},
+                {"route_name": "Second", "route_uid": "R2", "subroute_uid": "S2",
+                 "direction": 1, "board_stop_uid": "XFER", "alight_stop_uid": "END",
+                 "board_stop": "Transfer", "alight_stop": "End", "stops": 1},
+            ],
+        }]
+        second_pattern = {
+            "route_name": "Second", "route_uid": "R2", "subroute_uid": "S2",
+            "direction": 1,
+            "stops": [
+                {"stop_uid": "UP", "stop_name": "Upstream", "latitude": 25.0, "longitude": 121.0},
+                {"stop_uid": "XFER", "stop_name": "Transfer", "latitude": 25.0, "longitude": 121.001},
+                {"stop_uid": "END", "stop_name": "End", "latitude": 25.0, "longitude": 121.002},
+            ],
+        }
+        class FakeRepository:
+            def search_stops(self, query, limit=50):
+                return [{"stop_uid": query}]
+            def find_static_candidates(self, *args, **kwargs):
+                return candidates
+            def route_directions(self, route):
+                return [second_pattern] if route == "Second" else []
+            def get_schedule(self, route):
+                return None
+
+        eta_rows = [
+            {"RouteUID": "R1", "RouteName": {"Zh_tw": "First"}, "StopUID": "START",
+             "Direction": 0, "StopStatus": 0, "EstimateTime": 60},
+            {"RouteUID": "R2", "RouteName": {"Zh_tw": "Second"}, "StopUID": "XFER",
+             "Direction": 1, "StopStatus": 0, "EstimateTime": 120},
+            {"RouteUID": "R2", "RouteName": {"Zh_tw": "Second"}, "StopUID": "UP",
+             "Direction": 1, "StopStatus": 0, "EstimateTime": 240},
+        ]
+        fake_client = MagicMock(configured=True)
+        fake_client.get.return_value = eta_rows
+        output = StringIO()
+        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
+                with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
+                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate", return_value=120):
+                        with redirect_stdout(output):
+                            result = _run_candidate_live_plan("Start", "End")
+        self.assertEqual(result, 0)
+        fake_client.get.assert_called_once_with("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
+        self.assertIn("上游 ETA 補估", output.getvalue())
+        self.assertIn("Upstream", output.getvalue())
+        self.assertIn("missed_then_upstream_projected_eta", output.getvalue())
+
+    def test_live_candidate_plan_uses_static_cutoff_and_one_citywide_eta_call(self):
         candidates = []
         eta_rows = []
         for route, route_uid, stop_uid, seconds in (("284", "R284", "S284", 360),
@@ -400,15 +455,19 @@ class PlannerTests(unittest.TestCase):
         with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
             with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
                 with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
-                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate", return_value=600):
+                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate",
+                               side_effect=lambda leg, _edges: {
+                                   "611": 300, "284": 600, "207": 5_000,
+                               }[leg["route_name"]]):
                         with redirect_stdout(output):
                             result = _run_candidate_live_plan("Start", "End")
         self.assertEqual(result, 0)
         fake_client.get.assert_called_once_with("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
-        self.assertIn("3/3", output.getvalue())
-        self.assertEqual(output.getvalue().count("live_eta"), 3)
+        self.assertIn("2/3", output.getvalue())
+        self.assertEqual(output.getvalue().count("live_eta"), 2)
+        self.assertNotIn("\n2. 207", output.getvalue())
         ordered = [output.getvalue().index(f"\n{rank}. {route}")
-                   for rank, route in enumerate(("611", "207", "284"), start=1)]
+                   for rank, route in enumerate(("611", "284"), start=1)]
         self.assertEqual(ordered, sorted(ordered))
 
 
