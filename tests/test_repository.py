@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bus_optimizer.repository import BusRepository
+from backend.repository import BusRepository
 
 
 class RepositoryTests(unittest.TestCase):

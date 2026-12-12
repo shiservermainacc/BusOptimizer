@@ -309,13 +309,26 @@ class BusRepository:
         return [dict(row) for row in rows]
 
     def map_stops(self) -> list[dict[str, Any]]:
-        """Return all geocoded stops for the local stop map."""
+        """Return one map point per station ID and physical coordinate.
+
+        TDX contains multiple route-bound StopUID records for one physical pole.
+        Grouping by station ID and coordinates avoids drawing those records as
+        overlapping markers while keeping opposite-side poles separate.
+        """
         with self._connection() as conn:
             rows = conn.execute("""
-                SELECT stop_uid, name_zh, station_id, longitude, latitude
+                SELECT MIN(stop_uid) AS stop_uid,
+                       MIN(name_zh) AS name_zh,
+                       MIN(station_id) AS station_id,
+                       ROUND(AVG(longitude), 6) AS longitude,
+                       ROUND(AVG(latitude), 6) AS latitude,
+                       COUNT(*) AS source_record_count
                 FROM stops
                 WHERE latitude IS NOT NULL AND longitude IS NOT NULL
-                ORDER BY name_zh, stop_uid
+                GROUP BY CASE WHEN station_id IS NULL OR station_id = ''
+                              THEN 'coordinate-only' ELSE station_id END,
+                         ROUND(latitude, 5), ROUND(longitude, 5)
+                ORDER BY MIN(name_zh), MIN(stop_uid)
             """).fetchall()
         return [dict(row) for row in rows]
 

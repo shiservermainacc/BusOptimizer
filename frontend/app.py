@@ -1,7 +1,7 @@
 """First interactive map UI for Bus Journey Optimizer.
 
 Launch from the project root with:
-    python -m streamlit run bus_optimizer/app.py
+    python -m streamlit run frontend/app.py
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import streamlit as st
 from folium.plugins import FastMarkerCluster
 from streamlit.components.v1 import html
 
-from bus_optimizer.repository import DEFAULT_DB_PATH, BusRepository
+from backend.repository import DEFAULT_DB_PATH, BusRepository
 
 
 TAIPEI_CENTER = (25.0478, 121.5319)
@@ -67,7 +67,7 @@ def main() -> None:
 
     database_path = Path(DEFAULT_DB_PATH)
     if not database_path.exists():
-        st.warning("找不到本機 SQLite 資料庫。請先在專案資料夾執行 `python -m bus_optimizer sync`。")
+        st.warning("找不到本機 SQLite 資料庫。請先在專案資料夾執行 `python -m backend sync`。")
         return
 
     if st.button("重新載入站牌"):
@@ -81,8 +81,10 @@ def main() -> None:
         return
 
     metric_col, sync_col = st.columns([1, 3])
-    metric_col.metric("地圖站牌數", f"{len(stops):,}")
+    linked_stop_records = sum(int(stop.get("source_record_count") or 1) for stop in stops)
+    metric_col.metric("\u5be6\u969b\u7ad9\u724c\u4f4d\u7f6e", f"{len(stops):,}")
     sync_col.caption(f"靜態資料最後同步（UTC）：{last_sync}")
+    st.caption(f"\u5df2\u5c07 {linked_stop_records:,} \u7b46\u8def\u7dda\u7ad9\u724c\u8cc7\u6599\u4f9d\u7ad9\u4f4d\u8207\u5ea7\u6a19\u5408\u4f75\uff1b\u5730\u5716\u7fa4\u96c6\u6578\u4ee3\u8868\u9644\u8fd1\u4e0d\u540c\u7ad9\u4f4d\u6578\u3002")
 
     map_view = build_stop_map(stops)
     html(map_view.get_root().render(), height=MAP_HEIGHT, scrolling=False)

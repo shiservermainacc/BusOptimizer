@@ -8,12 +8,12 @@ from unittest.mock import MagicMock
 from contextlib import redirect_stdout
 from io import StringIO
 
-from bus_optimizer.planner import (Connection, StaticEdge, Transfer, earliest_journey,
+from backend.planner import (Connection, StaticEdge, Transfer, earliest_journey,
                                    estimate_headway_wait, evaluate_live_path, find_live_eta,
                                    first_missing_live_wait, static_dijkstra,
                                    wait_for_bus_after_missed)
-from bus_optimizer.tdx import TDXClient, _compact, create_tdx_ssl_context
-from bus_optimizer.__main__ import (_index_citywide_eta, _route_eta_matches,
+from backend.tdx import TDXClient, _compact, create_tdx_ssl_context
+from backend.__main__ import (_index_citywide_eta, _route_eta_matches,
                                     _resolve_fixed_route_leg, _select_route_stops,
                                     _run_candidate_live_plan, run_plan)
 
@@ -97,8 +97,8 @@ class PlannerTests(unittest.TestCase):
         response = MagicMock()
         response.__enter__.return_value = response
         response.read.return_value = b'{"ok": true}'
-        with patch("bus_optimizer.tdx.urlopen", side_effect=[rate_limited, response]) as mock_urlopen:
-            with patch("bus_optimizer.tdx.time.sleep") as mock_sleep:
+        with patch("backend.tdx.urlopen", side_effect=[rate_limited, response]) as mock_urlopen:
+            with patch("backend.tdx.time.sleep") as mock_sleep:
                 result = client._request_json("https://tdx.example")
         self.assertEqual(result, {"ok": True})
         mock_sleep.assert_called_once_with(43)
@@ -108,7 +108,7 @@ class PlannerTests(unittest.TestCase):
         client = TDXClient("id", "secret")
         rate_limited = HTTPError("https://tdx.example", 429, "rate limited", {}, None)
         with patch.object(client, "_get_token", return_value="token"):
-            with patch("bus_optimizer.tdx.urlopen", side_effect=rate_limited) as mock_urlopen:
+            with patch("backend.tdx.urlopen", side_effect=rate_limited) as mock_urlopen:
                 with self.assertRaises(HTTPError):
                     client.get("EstimatedTimeOfArrival/City/Taipei/284", max_429_retries=0)
         mock_urlopen.assert_called_once()
@@ -358,9 +358,9 @@ class PlannerTests(unittest.TestCase):
         fake_client = MagicMock(configured=True)
         fake_client.get.return_value = eta_rows
         output = StringIO()
-        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
-            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
-                with patch("bus_optimizer.__main__._build_static_graph", return_value=(nodes, [], set())):
+        with patch("backend.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("backend.__main__.TDXClient", return_value=fake_client):
+                with patch("backend.__main__._build_static_graph", return_value=(nodes, [], set())):
                     with redirect_stdout(output):
                         result = run_plan(["Start", "R1", "Mid", "R2", "End"])
         self.assertEqual(result, 0)
@@ -414,10 +414,10 @@ class PlannerTests(unittest.TestCase):
         fake_client = MagicMock(configured=True)
         fake_client.get.return_value = eta_rows
         output = StringIO()
-        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
-            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
-                with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
-                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate", return_value=120):
+        with patch("backend.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("backend.__main__.TDXClient", return_value=fake_client):
+                with patch("backend.__main__._build_static_graph", return_value=({}, [], set())):
+                    with patch("backend.__main__._ride_seconds_for_candidate", return_value=120):
                         with redirect_stdout(output):
                             result = _run_candidate_live_plan("Start", "End")
         self.assertEqual(result, 0)
@@ -452,10 +452,10 @@ class PlannerTests(unittest.TestCase):
         fake_client = MagicMock(configured=True)
         fake_client.get.return_value = eta_rows
         output = StringIO()
-        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
-            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
-                with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
-                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate",
+        with patch("backend.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("backend.__main__.TDXClient", return_value=fake_client):
+                with patch("backend.__main__._build_static_graph", return_value=({}, [], set())):
+                    with patch("backend.__main__._ride_seconds_for_candidate",
                                side_effect=lambda leg, _edges: {
                                    "611": 300, "284": 600, "207": 5_000,
                                }[leg["route_name"]]):
@@ -472,10 +472,10 @@ class PlannerTests(unittest.TestCase):
 
         fake_client.get.return_value = [eta_rows[1]]
         complete_output = StringIO()
-        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
-            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
-                with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
-                    with patch("bus_optimizer.__main__._ride_seconds_for_candidate",
+        with patch("backend.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("backend.__main__.TDXClient", return_value=fake_client):
+                with patch("backend.__main__._build_static_graph", return_value=({}, [], set())):
+                    with patch("backend.__main__._ride_seconds_for_candidate",
                                side_effect=lambda leg, _edges: {
                                    "611": 300, "284": 600, "207": 5_000,
                                }[leg["route_name"]]):

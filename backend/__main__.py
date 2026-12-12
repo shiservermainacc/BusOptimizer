@@ -23,7 +23,7 @@ def run_check() -> int:
     client = TDXClient()
     if not client.configured:
         print("尚未設定 TDX 憑證。請設定 TDX_CLIENT_ID、TDX_CLIENT_SECRET 後再執行。")
-        print("本次未送出任何 API 請求。可先執行: python -m bus_optimizer demo")
+        print("本次未送出任何 API 請求。可先執行: python -m backend demo")
         return 2
     results = client.probe()
     print("TDX 臺北市公車資料可用性檢查")
@@ -89,7 +89,7 @@ def run_sync() -> int:
 def run_summary() -> int:
     summary = BusRepository().summary()
     if not summary["routes"]:
-        print("本機尚無路線資料，請先執行 python -m bus_optimizer sync")
+        print("本機尚無路線資料，請先執行 python -m backend sync")
         return 1
     print("本機臺北公車資料摘要")
     print(f"路線：{summary['routes']:,} 筆")
@@ -1039,7 +1039,7 @@ def run_wait_estimate(route_name: str, at_text: str | None = None) -> int:
     repository = BusRepository()
     cached = repository.get_schedule(route_name)
     if not cached:
-        print(f"找不到路線 {route_name} 的本機班表；請先執行 python -m bus_optimizer schedule {route_name}")
+        print(f"找不到路線 {route_name} 的本機班表；請先執行 python -m backend schedule {route_name}")
         return 1
     try:
         at = datetime.fromisoformat(at_text) if at_text else datetime.now().astimezone()

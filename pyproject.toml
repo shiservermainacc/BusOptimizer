@@ -11,4 +11,4 @@ ui = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["bus_optimizer*"]
+include = ["backend*"]
