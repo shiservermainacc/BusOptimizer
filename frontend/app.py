@@ -111,21 +111,26 @@ def main() -> None:
     st.subheader("搜尋公車站牌")
     st.caption("在起點或終點欄位直接輸入站名，符合的站點會立即篩選出來。")
     station_names = load_station_names(str(database_path))
-    origin_col, destination_col, navigation_col = st.columns([1, 1, 0.7])
-    with origin_col:
-        origin_stop = station_search(station_names, label="起點站牌", key="origin_stop")
-    with destination_col:
-        destination_stop = station_search(
-            station_names, label="終點站牌", key="destination_stop",
-        )
-    with navigation_col:
-        st.write("")
-        st.button(
-            "開始導航",
-            disabled=True,
-            use_container_width=True,
-            help="導航功能尚未接上路線規劃，暫時無法使用。",
-        )
+    with st.form("journey_search", clear_on_submit=False):
+        origin_col, destination_col, navigation_col = st.columns([1, 1, 0.7])
+        with origin_col:
+            origin_stop = station_search(station_names, label="起點站牌", key="origin_stop")
+        with destination_col:
+            destination_stop = station_search(
+                station_names, label="終點站牌", key="destination_stop",
+            )
+        with navigation_col:
+            st.markdown("**導航**")
+            navigation_clicked = st.form_submit_button(
+                "開始導航",
+                type="primary",
+                use_container_width=True,
+            )
+    if navigation_clicked:
+        if origin_stop and destination_stop:
+            st.info(f"已選擇：{origin_stop} → {destination_stop}。導航功能尚未接上。")
+        else:
+            st.warning("請先選擇起點與終點站牌。")
     if origin_stop and destination_stop:
         st.info(f"已選擇：{origin_stop} → {destination_stop}。")
 
