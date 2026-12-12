@@ -186,11 +186,14 @@ class LivePathEstimate:
 
 
 def find_live_eta(rows: Iterable[dict], stop_uid: str, direction: int,
-                  fetched_at: datetime, *, stale_after_seconds: int = 300) -> LiveETA | None:
+                  fetched_at: datetime, *, route_uid: str | None = None,
+                  stale_after_seconds: int = 300) -> LiveETA | None:
     """Return the freshest usable TDX N1 ETA for one directed route stop."""
     matches: list[LiveETA] = []
     for row in rows:
         if not isinstance(row, dict) or str(row.get("StopUID") or "") != stop_uid:
+            continue
+        if route_uid and str(row.get("RouteUID") or "") != route_uid:
             continue
         try:
             if int(row.get("Direction")) != direction:
@@ -262,7 +265,8 @@ def evaluate_live_path(legs: list[dict], ride_seconds: list[int],
         direction = int(leg["direction"])
         board_uid = str(leg["board_stop_uid"])
         snapshot = eta_by_route.get(route)
-        eta = find_live_eta(snapshot[0], board_uid, direction, snapshot[1]) if snapshot else None
+        eta = find_live_eta(snapshot[0], board_uid, direction, snapshot[1],
+                            route_uid=leg.get("route_uid")) if snapshot else None
         periods = estimate_headway_wait(schedule_by_route.get(route, []), at, direction=direction)
         missed_this = False
         if eta is not None and eta.arrival_at >= at:
@@ -325,7 +329,8 @@ def first_missing_live_wait(legs: list[dict], ride_seconds: list[int],
         direction = int(leg["direction"])
         board_uid = str(leg["board_stop_uid"])
         snapshot = eta_by_route.get(route)
-        eta = find_live_eta(snapshot[0], board_uid, direction, snapshot[1]) if snapshot else None
+        eta = find_live_eta(snapshot[0], board_uid, direction, snapshot[1],
+                            route_uid=leg.get("route_uid")) if snapshot else None
         periods = estimate_headway_wait(schedule_by_route.get(route, []), at, direction=direction)
         if eta is not None and eta.arrival_at >= at:
             expected = round((eta.arrival_at - at).total_seconds())

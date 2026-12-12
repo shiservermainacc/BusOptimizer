@@ -16,11 +16,11 @@ python -m bus_optimizer summary
 python -m bus_optimizer stops "台北車站(公園)"
 python -m bus_optimizer route 234
 python -m bus_optimizer candidates "台北車站(公園)" "市政府"
-python -m bus_optimizer plan "捷運永春站(忠孝)" "臺灣科技大學" --alternatives 3
+python -m bus_optimizer plan "捷運永春站(忠孝)" "臺灣科技大學"
 python -m bus_optimizer schedule 284
 python -m bus_optimizer wait 284 --at 2026-12-14T08:10
 python -m bus_optimizer eta "捷運永春站(忠孝)" 284 611 --direction 0
-python -m bus_optimizer live "捷運永春站(忠孝)" "臺灣科技大學" --alternatives 3
+python -m bus_optimizer live "捷運永春站(忠孝)" "臺灣科技大學"
 python -m bus_optimizer demo
 python -m unittest discover -s tests -v
 ```
@@ -29,7 +29,7 @@ python -m unittest discover -s tests -v
 
 Python 3.13+ 的預設 TLS 嚴格模式可能拒絕缺少 Subject Key Identifier 的舊式 CA 憑證鏈。本專案只關閉 `VERIFY_X509_STRICT` 以相容這類憑證，仍保留 CA 信任鏈驗證與主機名稱驗證；不使用 `verify=False`。
 
-`candidates <起點> <終點>` 依靜態站序列出直達與轉乘組合；`plan/live` 取候選前幾條，以一次臺北市即時 ETA 快照估算等車，並沿用座標估算行駛時間。`plan --route 284 --route 611` 可指定路線順序；`--via <站名>` 可指定轉乘站。站名建議用雙引號包住。
+`candidates <起點> <終點>` 依靜態站序列出直達與轉乘組合；`plan/live` 預設評估最多 50 條候選，以一次臺北市即時 ETA 快照估算等車，再按預計抵達時間排序，並沿用座標估算行駛時間。輸出會列出有效 ETA 覆蓋的候選上車站數。可用 `--alternatives N` 調整方案數；`plan --route 284 --route 611` 可指定路線順序；`--via <站名>` 可指定轉乘站。站名建議用雙引號包住。
 
 ## MVP 範圍與限制
 

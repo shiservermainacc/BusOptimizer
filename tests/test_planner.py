@@ -199,6 +199,19 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(eta.estimate_seconds, 180)
         self.assertEqual(eta.arrival_at, now + timedelta(minutes=2))
 
+    def test_live_eta_requires_exact_route_uid_when_provided(self):
+        now = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+        rows = [
+            {"RouteUID": "R284", "StopUID": "S1", "Direction": 0,
+             "StopStatus": 0, "EstimateTime": 600,
+             "UpdateTime": "2026-12-14T08:00:00+00:00"},
+            {"RouteUID": "R611", "StopUID": "S1", "Direction": 0,
+             "StopStatus": 0, "EstimateTime": 60,
+             "UpdateTime": "2026-12-14T08:00:00+00:00"},
+        ]
+        eta = find_live_eta(rows, "S1", 0, now, route_uid="R284")
+        self.assertEqual(eta.estimate_seconds, 600)
+
     def test_missed_bus_uses_headway_for_next_expected_wait(self):
         first_bus = datetime(2026, 12, 14, 8, 10)
         arrival = datetime(2026, 12, 14, 8, 25)
@@ -284,6 +297,7 @@ class PlannerTests(unittest.TestCase):
         for route in ("284", "611", "207"):
             self.assertIn(route, output.getvalue())
         self.assertEqual(output.getvalue().count("\u9810\u8a08\u62b5\u9054"), 3)
+        self.assertIn("3/3", output.getvalue())
         ordered = [output.getvalue().index(f"\n{rank}. {route}")
                    for rank, route in enumerate(("611", "207", "284"), start=1)]
         self.assertEqual(ordered, sorted(ordered))

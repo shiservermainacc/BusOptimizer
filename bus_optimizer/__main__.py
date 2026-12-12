@@ -222,7 +222,7 @@ def run_plan(origin_query: str, destination_query: str, *,
             return any(needle in str(name).casefold() for name in names)
         candidates = [candidate for candidate in candidates
                       if all(visits(candidate, query) for query in via_filter)]
-    candidates = candidates[:max(1, min(limit, 10))]
+    candidates = candidates[:max(1, min(limit, 50))]
     if not candidates:
         print("\u5019\u9078\u4e2d\u6c92\u6709\u7b26\u5408\u6307\u5b9a\u8def\u7dda\uff0f\u8f49\u4e58\u7ad9\u7684\u8d70\u6cd5\uff1b\u53ef\u5148\u7528 candidates \u6aa2\u67e5\u53ef\u884c\u7d44\u5408\u3002")
         return 1
@@ -250,7 +250,18 @@ def run_plan(origin_query: str, destination_query: str, *,
     )
     by_uid, edges, _ = _build_static_graph(repository)
     start_at = datetime.now().astimezone()
+    boarding_points = {
+        (str(leg.get("route_uid") or ""), str(leg["board_stop_uid"]), int(leg["direction"]), str(leg["route_name"]))
+        for candidate in candidates for leg in candidate["legs"]
+    }
+    eta_coverage = 0
+    for route_uid, stop_uid, direction, route_name in boarding_points:
+        snapshot = eta_by_route.get(route_name)
+        if snapshot and find_live_eta(snapshot[0], stop_uid, direction, snapshot[1],
+                                      route_uid=route_uid or None):
+            eta_coverage += 1
     print(f"\u5019\u9078\u5373\u6642\u884c\u7a0b\uff1a{origin_query} \u2192 {destination_query}\uff1b\u51fa\u767c {start_at:%H:%M:%S}")
+    print(f"\u5019\u9078 {len(candidates)} \u689d\uff1b\u53ef\u7528 ETA \u7684\u4e0a\u8eca\u7ad9 {eta_coverage}/{len(boarding_points)} \u7d44\uff08\u4e00\u6b21\u53f0\u5317\u5168\u5e02\u6279\u6b21\uff09\u3002")
     print("\u53ea\u8a55\u4f30 candidates \u7522\u751f\u7684\u8def\u7dda\uff1bETA \u4f9d\u8a72\u6bb5 RouteUID\u3001StopUID \u8207\u65b9\u5411\u6bd4\u5c0d\u3002")
     print("\u884c\u99db\u6642\u9593\u6cbf\u7528\u5ea7\u6a19\u4f30\u503c\uff08\u8def\u5f91\u500d\u7387 1.35\u3001\u5e73\u5747 16 km/h\u3001\u6bcf\u7ad9\u505c\u9760 15 \u79d2\uff09\uff1b\u6b65\u884c\u901f\u5ea6 1.2 m/s\u3002")
 
@@ -634,8 +645,8 @@ def main() -> int:
                         help="限制 plan/live 的公車路線；可重複輸入並依順序指定轉乘路線")
     parser.add_argument("--via", dest="via_filter", action="append",
                         help="限制 plan/live 經過的轉乘站；可重複輸入")
-    parser.add_argument("--alternatives", type=int, default=3,
-                        help="plan/live 顯示幾個 candidates 方案（預設 3）")
+    parser.add_argument("--alternatives", type=int, default=50,
+                        help="plan/live 顯示幾個 candidates 方案（預設 50，上限 50）")
     args = parser.parse_args()
     if args.command == "check":
         return run_check()
