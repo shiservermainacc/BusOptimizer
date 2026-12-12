@@ -14,7 +14,8 @@ from bus_optimizer.planner import (Connection, StaticEdge, Transfer, earliest_jo
                                    wait_for_bus_after_missed)
 from bus_optimizer.tdx import TDXClient, _compact, create_tdx_ssl_context
 from bus_optimizer.__main__ import (_index_citywide_eta, _route_eta_matches,
-                                    _select_route_stops, run_plan)
+                                    _resolve_fixed_route_leg, _select_route_stops,
+                                    _run_candidate_live_plan, run_plan)
 
 
 class PlannerTests(unittest.TestCase):
@@ -242,6 +243,34 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result.arrival_at, now + timedelta(minutes=20))
         self.assertEqual(result.missed_connections, 0)
 
+    def test_live_path_uses_next_vehicle_after_transfer_eta_is_missed(self):
+        now = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
+        eta_rows = {
+            "First": ([
+                {"RouteUID": "R1", "StopUID": "S1", "Direction": 0,
+                 "StopStatus": 0, "EstimateTime": 60, "PlateNumb": "AAA-001",
+                 "DataTime": "2026-12-14T08:00:00+00:00"},
+            ], now),
+            "Second": ([
+                {"RouteUID": "R2", "StopUID": "S3", "Direction": 0,
+                 "StopStatus": 0, "EstimateTime": 120, "PlateNumb": "BBB-001",
+                 "DataTime": "2026-12-14T08:00:00+00:00"},
+                {"RouteUID": "R2", "StopUID": "S3", "Direction": 0,
+                 "StopStatus": 0, "EstimateTime": 600, "PlateNumb": "BBB-002",
+                 "DataTime": "2026-12-14T08:00:00+00:00"},
+            ], now),
+        }
+        result = evaluate_live_path([
+            {"route_name": "First", "route_uid": "R1", "direction": 0,
+             "board_stop_uid": "S1", "alight_stop": "Mid"},
+            {"route_name": "Second", "route_uid": "R2", "direction": 0,
+             "board_stop_uid": "S3", "alight_stop": "End"},
+        ], [120, 60], [0, 0], eta_rows, {}, now)
+        self.assertEqual(result.missed_connections, 1)
+        self.assertEqual(result.leg_details[1]["missed_buses"], 1)
+        self.assertEqual(result.leg_details[1]["wait_expected_seconds"], 600 - 60 - 120)
+        self.assertEqual(result.leg_details[1]["selected_eta"].plate_numb, "BBB-002")
+
     def test_live_path_without_eta_or_headway_is_incomplete(self):
         now = datetime(2026, 12, 14, 8, 10, tzinfo=timezone.utc)
         self.assertIsNone(evaluate_live_path([
@@ -256,34 +285,116 @@ class PlannerTests(unittest.TestCase):
         ], [600], [0], {}, {}, now)
         self.assertEqual(missing, ("NoData", "永春站"))
 
-    def test_plan_uses_top_candidates_and_one_citywide_eta_call(self):
+    def test_fixed_route_leg_direction_is_derived_from_stop_order(self):
+        nodes = {"S": {"station_id": "A"}, "M": {"station_id": "B"},
+                 "E": {"station_id": "C"}}
+        def pattern(direction, stops):
+            return {"route_name": "R1", "subroute_name": "R1",
+                    "route_uid": "UID1", "subroute_uid": f"SUB{direction}",
+                    "direction": direction, "stops": stops}
+        stops_forward = [
+            {"stop_uid": "S", "stop_name": "Start", "latitude": 25.0, "longitude": 121.0},
+            {"stop_uid": "M", "stop_name": "Mid", "latitude": 25.0, "longitude": 121.0035},
+        ]
+        stops_reverse = list(reversed(stops_forward))
+        class FakeRepository:
+            def search_stops(self, query, limit=100):
+                mapping = {"Start": ("S", "A"), "Mid": ("M", "B")}
+                uid, station = mapping[query]
+                return [{"stop_uid": uid, "station_id": station, "name_zh": query}]
+            def route_directions(self, route):
+                return [pattern(0, stops_forward), pattern(1, stops_reverse)]
+        leg, error = _resolve_fixed_route_leg(FakeRepository(), nodes, "Start", "R1", "Mid")
+        self.assertIsNone(error)
+        self.assertEqual(leg["direction"], 0)
+        self.assertEqual((leg["board_stop_uid"], leg["alight_stop_uid"]), ("S", "M"))
+
+    def test_plan_is_strict_route_chain_and_fetches_one_eta_snapshot(self):
         now = datetime.now().astimezone()
+        def pattern(route, route_uid, direction, stop_rows):
+            return {"route_name": route, "subroute_name": route, "route_uid": route_uid,
+                    "subroute_uid": route_uid + str(direction), "direction": direction,
+                    "stops": stop_rows}
+        r1_stops = [
+            {"stop_uid": "S0", "stop_name": "Start", "latitude": 25.0, "longitude": 121.0},
+            {"stop_uid": "S1", "stop_name": "Mid", "latitude": 25.0, "longitude": 121.0035},
+        ]
+        r2_stops = [
+            {"stop_uid": "S2", "stop_name": "Mid", "latitude": 25.0, "longitude": 121.004},
+            {"stop_uid": "S3", "stop_name": "End", "latitude": 25.0, "longitude": 121.006},
+        ]
+        nodes = {
+            "S0": {"stop_uid": "S0", "latitude": 25.0, "longitude": 121.0, "station_id": "A"},
+            "S1": {"stop_uid": "S1", "latitude": 25.0, "longitude": 121.0035, "station_id": "M"},
+            "S2": {"stop_uid": "S2", "latitude": 25.0, "longitude": 121.004, "station_id": "M"},
+            "S3": {"stop_uid": "S3", "latitude": 25.0, "longitude": 121.006, "station_id": "E"},
+        }
+        class FakeRepository:
+            def search_stops(self, query, limit=100):
+                values = {"Start": ("S0", "A"), "Mid": ("S1", "M"), "End": ("S3", "E")}
+                uid, station = values[query]
+                return [{"stop_uid": uid, "station_id": station, "name_zh": query}]
+            def route_directions(self, route):
+                if route == "R1":
+                    return [pattern("R1", "R1UID", 0, r1_stops),
+                            pattern("R1", "R1UID", 1, list(reversed(r1_stops)))]
+                if route == "R2":
+                    return [pattern("R2", "R2UID", 0, r2_stops),
+                            pattern("R2", "R2UID", 1, list(reversed(r2_stops)))]
+                return []
+            def get_schedule(self, route):
+                return None
+        eta_rows = [
+            {"RouteUID": "R1UID", "RouteName": {"Zh_tw": "R1"}, "StopUID": "S0",
+             "Direction": 0, "StopStatus": 0, "EstimateTime": 60,
+             "PlateNumb": "AAA-001", "DataTime": now.isoformat()},
+            {"RouteUID": "R2UID", "RouteName": {"Zh_tw": "R2"}, "StopUID": "S2",
+             "Direction": 0, "StopStatus": 0, "EstimateTime": 120,
+             "PlateNumb": "BBB-001", "DataTime": now.isoformat()},
+            {"RouteUID": "R2UID", "RouteName": {"Zh_tw": "R2"}, "StopUID": "S2",
+             "Direction": 0, "StopStatus": 0, "EstimateTime": 600,
+             "PlateNumb": "BBB-002", "DataTime": now.isoformat()},
+        ]
+        fake_client = MagicMock(configured=True)
+        fake_client.get.return_value = eta_rows
+        output = StringIO()
+        with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
+            with patch("bus_optimizer.__main__.TDXClient", return_value=fake_client):
+                with patch("bus_optimizer.__main__._build_static_graph", return_value=(nodes, [], set())):
+                    with redirect_stdout(output):
+                        result = run_plan(["Start", "R1", "Mid", "R2", "End"])
+        self.assertEqual(result, 0)
+        fake_client.get.assert_called_once_with("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
+        self.assertLess(output.getvalue().index("R1"), output.getvalue().index("R2"))
+        self.assertIn("AAA-001", output.getvalue())
+        self.assertIn("BBB-002", output.getvalue())
+        self.assertIn("missed_then_live_eta", output.getvalue())
+        self.assertNotIn("candidates", output.getvalue())
+
+    def test_live_candidate_plan_uses_one_citywide_eta_call(self):
         candidates = []
         eta_rows = []
-        for route, route_uid, stop_uid in (("284", "R284", "S284"),
-                                           ("611", "R611", "S611"),
-                                           ("207", "R207", "S207")):
+        for route, route_uid, stop_uid, seconds in (("284", "R284", "S284", 360),
+                                                    ("611", "R611", "S611", 60),
+                                                    ("207", "R207", "S207", 180)):
             candidates.append({"transfers": 0, "legs": [{
                 "route_name": route, "route_uid": route_uid, "direction": 0,
                 "board_stop_uid": stop_uid, "alight_stop_uid": f"D{stop_uid}",
-                "board_stop": "起點", "alight_stop": "終點", "stops": 4,
+                "board_stop": "\u8d77\u9ede", "alight_stop": "\u7d42\u9ede", "stops": 4,
             }]})
             eta_rows.append({"RouteUID": route_uid, "RouteName": {"Zh_tw": route},
                              "StopUID": stop_uid, "Direction": 0, "StopStatus": 0,
-                             "EstimateTime": {"284": 360, "611": 60, "207": 180}[route]})
+                             "EstimateTime": seconds})
 
         class FakeRepository:
             def search_stops(self, query, limit=50):
                 return [{"stop_uid": query}]
-
             def find_static_candidates(self, *args, **kwargs):
                 return candidates
-
             def get_schedule(self, route):
                 return None
 
-        fake_client = MagicMock()
-        fake_client.configured = True
+        fake_client = MagicMock(configured=True)
         fake_client.get.return_value = eta_rows
         output = StringIO()
         with patch("bus_optimizer.__main__.BusRepository", return_value=FakeRepository()):
@@ -291,13 +402,11 @@ class PlannerTests(unittest.TestCase):
                 with patch("bus_optimizer.__main__._build_static_graph", return_value=({}, [], set())):
                     with patch("bus_optimizer.__main__._ride_seconds_for_candidate", return_value=600):
                         with redirect_stdout(output):
-                            result = run_plan("起點", "終點")
+                            result = _run_candidate_live_plan("Start", "End")
         self.assertEqual(result, 0)
         fake_client.get.assert_called_once_with("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
-        for route in ("284", "611", "207"):
-            self.assertIn(route, output.getvalue())
-        self.assertEqual(output.getvalue().count("\u9810\u8a08\u62b5\u9054"), 3)
         self.assertIn("3/3", output.getvalue())
+        self.assertEqual(output.getvalue().count("live_eta"), 3)
         ordered = [output.getvalue().index(f"\n{rank}. {route}")
                    for rank, route in enumerate(("611", "207", "284"), start=1)]
         self.assertEqual(ordered, sorted(ordered))

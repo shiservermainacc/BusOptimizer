@@ -7,7 +7,7 @@ from urllib.parse import quote
 
 from .planner import (Connection, StaticEdge, Transfer, earliest_journey,
                       estimate_headway_wait, evaluate_live_path, first_missing_live_wait,
-                      find_live_eta, haversine_m,
+                      find_live_eta, find_live_etas, haversine_m,
                       static_dijkstra, wait_for_bus_after_missed)
 from .repository import BusRepository
 from .sync import sync_static_data
@@ -192,7 +192,7 @@ def _build_static_graph(repository: BusRepository):
     return by_uid, edges, walk_pairs
 
 
-def run_plan(origin_query: str, destination_query: str, *,
+def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
              route_filter: list[str] | None = None,
              via_filter: list[str] | None = None,
              limit: int = 3) -> int:
@@ -322,7 +322,204 @@ def run_plan(origin_query: str, destination_query: str, *,
             print(f"   {detail['route_name']} {direction}\uff1a\u7b49 {detail['wait_expected_seconds'] // 60} \u5206 "
                   f"{detail['wait_expected_seconds'] % 60} \u79d2 [{detail['wait_source']}]\uff1b"
                   f"\u642d\u4e58\u7d04 {detail['ride_seconds'] // 60} \u5206")
+            if detail.get("missed_buses"):
+                selected = detail.get("selected_eta")
+                selected_text = f" {selected.arrival_at:%H:%M:%S}" if selected else ""
+                print(f"      預估到達時已錯過 {detail['missed_buses']} 班 ETA；改搭下一班可趕上的車{selected_text}")
     print("TDX ETA \u662f\u672c\u6b21\u5feb\u7167\uff1b\u884c\u99db\u6642\u9593\u4ecd\u662f\u5ea7\u6a19\u4f30\u503c\uff0c\u65b9\u5411\u7531 candidates \u7ad9\u5e8f\u6c7a\u5b9a\u3002")
+    return 0
+
+
+def _positions_for_requested_stop(repository: BusRepository, by_uid: dict[str, dict],
+                                   pattern: dict, query: str) -> list[int]:
+    hits = repository.search_stops(query, limit=100)
+    if not hits:
+        return []
+    normalized = query.strip().casefold()
+    exact = [row for row in hits if str(row.get("name_zh") or "").strip().casefold() == normalized]
+    preferred = exact or hits
+    stop_uids = {str(row["stop_uid"]) for row in preferred}
+    station_ids = {str(row.get("station_id") or "") for row in preferred
+                   if row.get("station_id")}
+    positions = []
+    for index, stop in enumerate(pattern.get("stops", [])):
+        uid = str(stop.get("stop_uid") or "")
+        stop_name = str(stop.get("stop_name") or "")
+        node = by_uid.get(uid, {})
+        if (uid in stop_uids or
+                (node.get("station_id") and str(node["station_id"]) in station_ids) or
+                normalized in stop_name.casefold()):
+            positions.append(index)
+    return positions
+
+
+def _ride_seconds_for_pattern(pattern: dict, start_index: int, end_index: int) -> int | None:
+    stops = pattern.get("stops", [])
+    seconds = 0
+    for index in range(start_index, end_index):
+        first, second = stops[index], stops[index + 1]
+        if None in (first.get("latitude"), first.get("longitude"),
+                    second.get("latitude"), second.get("longitude")):
+            return None
+        distance = haversine_m(first["latitude"], first["longitude"],
+                               second["latitude"], second["longitude"])
+        seconds += max(30, round(distance * 1.35 / (16_000 / 3_600)) + 15)
+    return seconds
+
+
+def _resolve_fixed_route_leg(repository: BusRepository, by_uid: dict[str, dict],
+                             start_query: str, route_query: str,
+                             end_query: str) -> tuple[dict | None, str | None]:
+    patterns = repository.route_directions(route_query)
+    if not patterns:
+        return None, f"\u627e\u4e0d\u5230\u516c\u8eca\u8def\u7dda\uff1a{route_query}"
+    options = []
+    for pattern in patterns:
+        starts = _positions_for_requested_stop(repository, by_uid, pattern, start_query)
+        ends = _positions_for_requested_stop(repository, by_uid, pattern, end_query)
+        for start_index in starts:
+            for end_index in ends:
+                if end_index <= start_index:
+                    continue
+                first, last = pattern["stops"][start_index], pattern["stops"][end_index]
+                ride_seconds = _ride_seconds_for_pattern(pattern, start_index, end_index)
+                leg = {
+                    "route_name": pattern["route_name"],
+                    "subroute_name": pattern["subroute_name"],
+                    "route_uid": pattern["route_uid"],
+                    "subroute_uid": pattern["subroute_uid"],
+                    "direction": int(pattern["direction"]),
+                    "board_stop": first["stop_name"],
+                    "board_stop_uid": str(first["stop_uid"]),
+                    "alight_stop": last["stop_name"],
+                    "alight_stop_uid": str(last["stop_uid"]),
+                    "stops": end_index - start_index,
+                }
+                options.append((ride_seconds is None, ride_seconds or 0, leg, ride_seconds))
+    if not options:
+        return None, (f"{route_query} \u7121\u6cd5\u4f9d\u7ad9\u5e8f\u5f9e\u300c{start_query}\u300d"
+                      f"\u642d\u5230\u300c{end_query}\u300d\uff1b\u8acb\u78ba\u8a8d\u5169\u7ad9\u540c\u5728\u53ef\u884c\u65b9\u5411\u3002")
+    options.sort(key=lambda item: (item[0], item[1], item[2]["direction"],
+                                   item[2]["subroute_uid"]))
+    _, _, leg, ride_seconds = options[0]
+    leg["estimated_ride_seconds"] = ride_seconds
+    return leg, None
+
+
+def run_plan(route_plan: list[str]) -> int:
+    """Estimate a user-fixed stop/route sequence; never substitute other routes."""
+    if len(route_plan) < 3 or len(route_plan) % 2 != 1:
+        print('Usage: plan "start stop" "bus 1" "transfer stop" ["bus 2" "end stop"]')
+        return 2
+    stops = route_plan[0::2]
+    requested_routes = route_plan[1::2]
+    repository = BusRepository()
+    by_uid, _, _ = _build_static_graph(repository)
+    legs = []
+    rides = []
+    for index, route in enumerate(requested_routes):
+        leg, error = _resolve_fixed_route_leg(
+            repository, by_uid, stops[index], route, stops[index + 1],
+        )
+        if error:
+            print(error)
+            return 1
+        legs.append(leg)
+        rides.append(leg["estimated_ride_seconds"])
+    if any(ride is None for ride in rides):
+        print("\u81f3\u5c11\u4e00\u6bb5\u8def\u7dda\u7f3a\u5c11\u7ad9\u724c\u5ea7\u6a19\uff0c\u7121\u6cd5\u8a08\u7b97\u884c\u99db\u6642\u9593\u3002\u8acb\u5148\u91cd\u65b0\u540c\u6b65\u975c\u614b\u8cc7\u6599\u3002")
+        return 1
+
+    walks = [0]
+    for index in range(1, len(legs)):
+        walks.append(_walk_seconds_between_stops(
+            by_uid.get(legs[index - 1]["alight_stop_uid"]),
+            by_uid.get(legs[index]["board_stop_uid"]),
+        ))
+    schedules = {}
+    for leg in legs:
+        cache = repository.get_schedule(leg["route_name"])
+        schedules[leg["route_name"]] = cache["rows"] if cache else []
+
+    client = TDXClient()
+    if not client.configured:
+        print("\u5373\u6642 plan \u9700\u8981 TDX_CLIENT_ID \u8207 TDX_CLIENT_SECRET\uff1b\u8acb\u8a2d\u5b9a\u74b0\u5883\u8b8a\u6578\u6216\u5c08\u6848 .env\u3002")
+        return 2
+    try:
+        payload = client.get("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
+    except HTTPError as exc:
+        code = exc.code
+        detail = exc.read().decode("utf-8", errors="replace")[:240]
+        exc.close()
+        print(f"TDX \u5373\u6642 ETA \u67e5\u8a62\u5931\u6557\uff08HTTP {code}\uff09\uff1a{detail or '\u7121\u932f\u8aa4\u8aaa\u660e'}")
+        return 1
+    except Exception as exc:
+        print(f"TDX \u5373\u6642 ETA \u67e5\u8a62\u5931\u6557\uff1a{exc}")
+        return 1
+
+    fetched_at = datetime.now().astimezone()
+    payload_rows = payload if isinstance(payload, list) else [payload]
+    rows = [row for row in payload_rows if isinstance(row, dict)]
+    eta_by_route = _index_citywide_eta(rows, [{"legs": legs}], fetched_at)
+    start_at = datetime.now().astimezone()
+    boarding_eta_lists = []
+    for leg in legs:
+        snapshot = eta_by_route.get(leg["route_name"])
+        arrivals = find_live_etas(
+            snapshot[0], leg["board_stop_uid"], leg["direction"], snapshot[1],
+            route_uid=leg.get("route_uid"),
+        ) if snapshot else []
+        boarding_eta_lists.append(arrivals)
+
+    print(f"\u56fa\u5b9a\u8def\u7dda plan\uff1a{' \u2192 '.join(route_plan)}")
+    print(f"\u51fa\u767c {start_at:%H:%M:%S}\uff1b\u56fa\u5b9a {len(legs)} \u6bb5\u516c\u8eca\uff0c\u4e0d\u6703\u66ff\u63db\u8def\u7dda\u3002")
+    print(f"\u5373\u6642 ETA \u6279\u6b21\u8cc7\u6599 {len(rows)} \u7b46\uff1b\u6709\u6548\u4e0a\u8eca\u7ad9 ETA {sum(bool(x) for x in boarding_eta_lists)}/{len(legs)} \u6bb5\u3002")
+    print("ETA \u4f9d RouteUID\u3001StopUID \u3001Direction \u914d\u5c0d\uff1b\u4e00\u500b\u7ad9\u9ede\u6703\u5217\u51fa TDX \u56de\u50b3\u7684\u591a\u53f0\u8eca\u9810\u4f30\u3002")
+    for leg, arrivals in zip(legs, boarding_eta_lists):
+        direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
+        print(f"ETA {leg['board_stop']}\uff0f{leg['route_name']} {direction}\uff1a", end="")
+        route_uids = {str(leg["route_uid"])} if leg.get("route_uid") else set()
+        matching_rows = [row for row in rows if _route_eta_matches(
+            row, {leg["board_stop_uid"]}, route_uids,
+            {str(leg["route_name"])}, leg["direction"],
+        )]
+        if not arrivals:
+            if matching_rows:
+                statuses = sorted({str(row.get("StopStatus", "?")) for row in matching_rows})
+                print(f"TDX \u56de\u50b3 {len(matching_rows)} \u7b46\uff0c\u4f46\u6c92\u6709\u65b0\u9bae\u4e14\u72c0\u614b\u6b63\u5e38\u7684 ETA\uff08StopStatus={','.join(statuses)}\uff09")
+            else:
+                print("\u5168\u5e02 ETA \u5feb\u7167\u6c92\u6709\u6b64 RouteUID\uff0fStopUID\uff0f\u65b9\u5411\u7684\u8cc7\u6599")
+            continue
+        print("\uff1b".join(
+            f"{item.plate_numb or '\u8eca\u8f1b'} \u7d04 {item.arrival_at:%H:%M:%S}"
+            for item in arrivals
+        ))
+
+    estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
+    movement = sum(rides) + sum(walks)
+    if estimate is None:
+        missing = first_missing_live_wait(legs, rides, walks, eta_by_route, schedules, start_at)
+        print(f"\u79fb\u52d5\u6642\u9593\uff1a{movement // 60} \u5206 {movement % 60} \u79d2\uff08\u6b65\u884c {sum(walks)} \u79d2\uff1b\u516c\u8eca\u884c\u99db {sum(rides)} \u79d2\uff09")
+        if missing:
+            print(f"\u7121\u6cd5\u8a08\u7b97\u5b8c\u6574\u62b5\u9054\u6642\u9593\uff1a{missing[0]}\uff0f{missing[1]} \u6c92\u6709\u53ef\u7528 ETA \u6216\u5df2\u5feb\u53d6\u73ed\u8ddd\u3002")
+        return 1
+
+    total = int((estimate.arrival_at - start_at).total_seconds())
+    print(f"\\n\u9810\u4f30\u7e3d\u6642\u9593\uff1a{total // 60} \u5206 {total % 60} \u79d2\uff1b\u62b5\u9054 {estimate.arrival_at:%H:%M:%S}")
+    print(f"\u7d44\u6210\uff1a\u6b65\u884c {estimate.walking_seconds // 60} \u5206 {estimate.walking_seconds % 60} \u79d2 + "
+          f"\u5019\u8eca {estimate.wait_expected_seconds // 60} \u5206 {estimate.wait_expected_seconds % 60} \u79d2 + "
+          f"\u884c\u99db {estimate.moving_seconds // 60} \u5206 {estimate.moving_seconds % 60} \u79d2")
+    for index, (leg, detail) in enumerate(zip(legs, estimate.leg_details)):
+        direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
+        print(f"{index + 1}. {leg['route_name']} {direction}\uff1a{leg['board_stop']} \u2192 {leg['alight_stop']}")
+        if index:
+            print(f"   \u62b5\u9054\u8f49\u4e58\u7ad9\u724c {detail['reached_stop_at']:%H:%M:%S}\uff1b\u6b65\u884c {detail['walk_before_seconds']} \u79d2")
+        if detail["missed_buses"]:
+            print(f"   \u62b5\u9054\u6642\u5df2\u932f\u904e ETA \u4e0a {detail['missed_buses']} \u73ed\uff1b\u63a1\u7528\u5176\u5f8c\u53ef\u8d95\u4e0a\u7684\u8eca\u6b21\u3002")
+        print(f"   \u5019\u8eca {detail['wait_expected_seconds'] // 60} \u5206 {detail['wait_expected_seconds'] % 60} \u79d2 "
+              f"[{detail['wait_source']}]\uff1b\u9810\u8a08\u4e0a\u8eca {detail['board_at']:%H:%M:%S}\uff1b"
+              f"\u884c\u99db {detail['ride_seconds'] // 60} \u5206 {detail['ride_seconds'] % 60} \u79d2\uff1b"
+              f"\u9810\u8a08\u4e0b\u8eca {detail['alight_at']:%H:%M:%S}")
     return 0
 
 
@@ -517,8 +714,9 @@ def run_live_plan(origin_query: str, destination_query: str, *,
                  route_filter: list[str] | None = None,
                  via_filter: list[str] | None = None,
                  limit: int = 3) -> int:
-    return run_plan(origin_query, destination_query, route_filter=route_filter,
-                    via_filter=via_filter, limit=limit)
+    return _run_candidate_live_plan(origin_query, destination_query,
+                                    route_filter=route_filter,
+                                    via_filter=via_filter, limit=limit)
 
 
 def run_schedule(route_name: str, *, refresh: bool = False) -> int:
@@ -642,11 +840,11 @@ def main() -> int:
     parser.add_argument("--at", help="local date/time for offline headway analysis (wait command only)")
     parser.add_argument("--direction", choices=("0", "1"), help="ETA 查詢方向：0=去程，1=返程")
     parser.add_argument("--route", dest="route_filter", action="append",
-                        help="限制 plan/live 的公車路線；可重複輸入並依順序指定轉乘路線")
+                        help="限制 live 的公車路線；可重複輸入並依順序指定轉乘路線")
     parser.add_argument("--via", dest="via_filter", action="append",
-                        help="限制 plan/live 經過的轉乘站；可重複輸入")
+                        help="限制 live 經過的轉乘站；可重複輸入")
     parser.add_argument("--alternatives", type=int, default=50,
-                        help="plan/live 顯示幾個 candidates 方案（預設 50，上限 50）")
+                        help="live 顯示幾個 candidates 方案（預設 50，上限 50）")
     args = parser.parse_args()
     if args.command == "check":
         return run_check()
@@ -669,14 +867,15 @@ def main() -> int:
             parser.error('candidates 命令需要起點和終點站名，例如：candidates "台北車站(公園)" "市政府"')
         return run_candidates(args.query[0], args.query[1])
     if args.command == "plan":
-        if len(args.query) != 2:
-            parser.error('plan 需要起點與終點站名，例如：plan "捷運永春站(忠孝)" "臺灣科技大學"')
+        if len(args.query) < 3 or len(args.query) % 2 != 1:
+            parser.error('plan expects "start" "bus1" "transfer stop" ["bus2" ... "end"] (odd number of arguments, at least 3).')
         if args.at:
-            parser.error("plan 使用目前即時 ETA，不接受 --at；離線班距分析請用 wait。")
+            parser.error("plan uses current live ETA and does not accept --at.")
         if args.direction:
-            parser.error("plan 會依 candidates 每段路線的站序自動決定方向，不接受 --direction。")
-        return run_plan(args.query[0], args.query[1], route_filter=args.route_filter,
-                        via_filter=args.via_filter, limit=args.alternatives)
+            parser.error("plan infers direction from stop order; do not pass --direction.")
+        if args.route_filter or args.via_filter:
+            parser.error("plan route and transfer stops are specified positionally; --route/--via apply to live only.")
+        return run_plan(args.query)
     if args.command == "live":
         if len(args.query) != 2:
             parser.error('live 需要起點與終點站名，例如：live "捷運永春站(忠孝)" "臺灣科技大學"')

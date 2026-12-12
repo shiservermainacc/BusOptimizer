@@ -16,7 +16,7 @@ python -m bus_optimizer summary
 python -m bus_optimizer stops "台北車站(公園)"
 python -m bus_optimizer route 234
 python -m bus_optimizer candidates "台北車站(公園)" "市政府"
-python -m bus_optimizer plan "捷運永春站(忠孝)" "臺灣科技大學"
+python -m bus_optimizer plan "捷運永春站(忠孝)" "284" "吳興街口" "基隆路幹線" "臺灣科技大學"
 python -m bus_optimizer schedule 284
 python -m bus_optimizer wait 284 --at 2026-12-14T08:10
 python -m bus_optimizer eta "捷運永春站(忠孝)" 284 611 --direction 0
@@ -29,11 +29,13 @@ python -m unittest discover -s tests -v
 
 Python 3.13+ 的預設 TLS 嚴格模式可能拒絕缺少 Subject Key Identifier 的舊式 CA 憑證鏈。本專案只關閉 `VERIFY_X509_STRICT` 以相容這類憑證，仍保留 CA 信任鏈驗證與主機名稱驗證；不使用 `verify=False`。
 
-`candidates <起點> <終點>` 依靜態站序列出直達與轉乘組合；`plan/live` 預設評估最多 50 條候選，以一次臺北市即時 ETA 快照估算等車，再按預計抵達時間排序，並沿用座標估算行駛時間。輸出會列出有效 ETA 覆蓋的候選上車站數。可用 `--alternatives N` 調整方案數；`plan --route 284 --route 611` 可指定路線順序；`--via <站名>` 可指定轉乘站。站名建議用雙引號包住。
+`candidates <起點> <終點>` 只負責列出靜態候選，不作即時排序。`live <起點> <終點>` 保留候選路線搜尋，以一份台北市 ETA 快照評估最多 50 個方案，再依預計抵達時間排序；可用 `--alternatives N`、`--route`、`--via` 篩選。
+
+`plan` 接受固定的站點／路線序列：`plan <起點> <公車1> <轉乘站1> [<公車2> <轉乘站2> ...] <終點>`。例如 `plan "捷運永春站(忠孝)" 284 "吳興街口" "基隆路幹線" "臺灣科技大學"` 會嚴格依序搭 284 到吳興街口，再搭基隆路幹線到終點，不會替換路線。方向由該路線的站序決定。計算候車時會比對指定路線、StopUID、方向，並保留 TDX 回傳的多筆車輛 ETA；抵達轉乘站晚於某些 ETA 時，會改等之後仍趕得上的車。站名建議用雙引號包住。
 
 ## MVP 範圍與限制
 
-- `plan/live` 只評分 `candidates` 生成的路線組合，依路線 UID、StopUID 與候選站序的方向配對 ETA，避免反向站牌。
+- `live` 只評分 `candidates` 生成的路線組合；`plan` 只計算使用者指定的固定路線序列。
 - 行駛時間仍是座標距離估算，候車先用即時 ETA，錯過班車時只在有可用班距快取時推估下一班。
-- 若站點沒有正常 ETA、也沒有適用班距，`plan/live` 會標出缺資料的路線及站點，不乱給總時間。
+- 若站點沒有正常 ETA、也沒有適用班距，`plan/live` 會標出缺資料的路線及站點，不會虛構總時間。
 - TDX 即時 API 目前透過 `check` 驗證，尚未引入地理編碼、地圖或前端。

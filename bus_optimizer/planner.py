@@ -171,6 +171,7 @@ class LiveETA:
     arrival_at: datetime
     estimate_seconds: int
     update_time: datetime
+    plate_numb: str | None = None
 
 
 @dataclass(frozen=True)
@@ -185,11 +186,11 @@ class LivePathEstimate:
     leg_details: tuple[dict, ...]
 
 
-def find_live_eta(rows: Iterable[dict], stop_uid: str, direction: int,
-                  fetched_at: datetime, *, route_uid: str | None = None,
-                  stale_after_seconds: int = 300) -> LiveETA | None:
-    """Return the freshest usable TDX N1 ETA for one directed route stop."""
-    matches: list[LiveETA] = []
+def find_live_etas(rows: Iterable[dict], stop_uid: str, direction: int,
+                   fetched_at: datetime, *, route_uid: str | None = None,
+                   stale_after_seconds: int = 300) -> list[LiveETA]:
+    """Return every fresh, usable vehicle ETA for one directed route stop."""
+    matches: dict[tuple[str, datetime], LiveETA] = {}
     for row in rows:
         if not isinstance(row, dict) or str(row.get("StopUID") or "") != stop_uid:
             continue
@@ -198,8 +199,6 @@ def find_live_eta(rows: Iterable[dict], stop_uid: str, direction: int,
         try:
             if int(row.get("Direction")) != direction:
                 continue
-            # TDX defines 0 as a normal ETA. Other stop statuses mean the
-            # service has not departed, skips this stop, has ended, or is unknown.
             if int(row.get("StopStatus", 0)) != 0:
                 continue
             estimate = int(row.get("EstimateTime"))
@@ -208,7 +207,7 @@ def find_live_eta(rows: Iterable[dict], stop_uid: str, direction: int,
         if estimate < 0:
             continue
         updated = fetched_at
-        raw_update = row.get("UpdateTime") or row.get("SrcUpdateTime")
+        raw_update = row.get("DataTime") or row.get("UpdateTime") or row.get("SrcUpdateTime")
         if raw_update:
             try:
                 updated = datetime.fromisoformat(str(raw_update))
@@ -218,8 +217,20 @@ def find_live_eta(rows: Iterable[dict], stop_uid: str, direction: int,
                 continue
         if abs((fetched_at - updated).total_seconds()) > stale_after_seconds:
             continue
-        matches.append(LiveETA(updated + timedelta(seconds=estimate), estimate, updated))
-    return min(matches, key=lambda item: item.arrival_at) if matches else None
+        arrival = updated + timedelta(seconds=estimate)
+        plate = str(row.get("PlateNumb") or "")
+        matches[(plate, arrival)] = LiveETA(arrival, estimate, updated, plate or None)
+    return sorted(matches.values(), key=lambda item: item.arrival_at)
+
+
+def find_live_eta(rows: Iterable[dict], stop_uid: str, direction: int,
+                  fetched_at: datetime, *, route_uid: str | None = None,
+                  stale_after_seconds: int = 300) -> LiveETA | None:
+    """Return the soonest usable ETA; use find_live_etas when later vehicles matter."""
+    matches = find_live_etas(rows, stop_uid, direction, fetched_at,
+                             route_uid=route_uid,
+                             stale_after_seconds=stale_after_seconds)
+    return matches[0] if matches else None
 
 
 def wait_for_bus_after_missed(first_bus_at: datetime, arrival_at: datetime,
@@ -242,16 +253,41 @@ def wait_for_bus_after_missed(first_bus_at: datetime, arrival_at: datetime,
     return min(low, high), expected, max(low, high)
 
 
+def _wait_from_live_etas(etas: list[LiveETA], at: datetime,
+                         periods: list[HeadwayWaitEstimate], *,
+                         allow_recent_arrival: bool) -> tuple[int, int, int, str, int, LiveETA | None] | None:
+    """Select the next vehicle after arrival, accounting for already missed ETAs."""
+    past = [eta for eta in etas if eta.arrival_at < at]
+    upcoming = [eta for eta in etas if eta.arrival_at >= at]
+    if upcoming:
+        chosen = upcoming[0]
+        missed = len(past)
+        if allow_recent_arrival and missed == len(etas) and at - etas[-1].arrival_at <= timedelta(seconds=60):
+            return 0, 0, 0, "live_eta_arriving", 0, etas[-1]
+        seconds = max(0, round((chosen.arrival_at - at).total_seconds()))
+        source = "missed_then_live_eta" if missed else "live_eta"
+        return seconds, seconds, seconds, source, missed, chosen
+    if allow_recent_arrival and etas and at - etas[-1].arrival_at <= timedelta(seconds=60):
+        return 0, 0, 0, "live_eta_arriving", 0, etas[-1]
+    if periods:
+        period = periods[0]
+        if etas:
+            low, expected, high = wait_for_bus_after_missed(
+                etas[-1].arrival_at, at,
+                period.min_headway_mins, period.max_headway_mins,
+            )
+            return low, expected, high, "missed_then_headway", len(etas), None
+        return (period.min_wait_seconds, period.expected_wait_seconds,
+                period.max_wait_seconds, "headway_fallback", 0, None)
+    return None
+
+
 def evaluate_live_path(legs: list[dict], ride_seconds: list[int],
                        walk_before_leg: list[int],
                        eta_by_route: dict[str, tuple[list[dict], datetime]],
                        schedule_by_route: dict[str, list[dict]],
                        start_at: datetime) -> LivePathEstimate | None:
-    """Evaluate a direct/transfer path with live ETA, falling back to headways.
-
-    Returns ``None`` when any boarding wait cannot be established. The caller
-    must not present such a path as having a complete arrival prediction.
-    """
+    """Evaluate a directed path with all current vehicle ETAs and headway fallback."""
     if not legs or len(ride_seconds) != len(legs) or len(walk_before_leg) != len(legs):
         return None
     at = start_at
@@ -265,37 +301,19 @@ def evaluate_live_path(legs: list[dict], ride_seconds: list[int],
         direction = int(leg["direction"])
         board_uid = str(leg["board_stop_uid"])
         snapshot = eta_by_route.get(route)
-        eta = find_live_eta(snapshot[0], board_uid, direction, snapshot[1],
-                            route_uid=leg.get("route_uid")) if snapshot else None
+        etas = find_live_etas(snapshot[0], board_uid, direction, snapshot[1],
+                              route_uid=leg.get("route_uid")) if snapshot else []
         periods = estimate_headway_wait(schedule_by_route.get(route, []), at, direction=direction)
-        missed_this = False
-        if eta is not None and eta.arrival_at >= at:
-            low = expected = high = max(0, round((eta.arrival_at - at).total_seconds()))
-            wait_source = "live_eta"
-        elif eta is not None and index > 0:
-            if not periods:
-                return None
-            period = periods[0]
-            low, expected, high = wait_for_bus_after_missed(
-                eta.arrival_at, at, period.min_headway_mins, period.max_headway_mins,
-            )
-            wait_source = "missed_then_headway"
-            missed_this = True
-        elif eta is not None and at - eta.arrival_at <= timedelta(seconds=60):
-            low = expected = high = 0
-            wait_source = "live_eta_arriving"
-        elif periods:
-            period = periods[0]
-            low, expected, high = (period.min_wait_seconds,
-                                   period.expected_wait_seconds,
-                                   period.max_wait_seconds)
-            wait_source = "headway_fallback"
-        else:
+        wait = _wait_from_live_etas(etas, at, periods, allow_recent_arrival=(index == 0))
+        if wait is None:
             return None
+        low, expected, high, wait_source, missed_this, selected_eta = wait
+        reached_stop_at = at
+        board_at = at + timedelta(seconds=expected)
         wait_min += low
         wait_expected += expected
         wait_max += high
-        missed += int(missed_this)
+        missed += int(index > 0 and missed_this > 0)
         at += timedelta(seconds=expected)
         ride = max(0, int(ride_seconds[index]))
         moving += ride
@@ -309,7 +327,13 @@ def evaluate_live_path(legs: list[dict], ride_seconds: list[int],
             "wait_source": wait_source,
             "ride_seconds": ride,
             "walk_before_seconds": walk,
-            "missed_connection": missed_this,
+            "missed_connection": missed_this > 0,
+            "missed_buses": missed_this,
+            "live_etas": tuple(etas),
+            "selected_eta": selected_eta,
+            "reached_stop_at": reached_stop_at,
+            "board_at": board_at,
+            "alight_at": board_at + timedelta(seconds=ride),
         })
         at += timedelta(seconds=ride)
     return LivePathEstimate(at, moving, walking, wait_min, wait_expected, wait_max,
@@ -329,25 +353,13 @@ def first_missing_live_wait(legs: list[dict], ride_seconds: list[int],
         direction = int(leg["direction"])
         board_uid = str(leg["board_stop_uid"])
         snapshot = eta_by_route.get(route)
-        eta = find_live_eta(snapshot[0], board_uid, direction, snapshot[1],
-                            route_uid=leg.get("route_uid")) if snapshot else None
+        etas = find_live_etas(snapshot[0], board_uid, direction, snapshot[1],
+                              route_uid=leg.get("route_uid")) if snapshot else []
         periods = estimate_headway_wait(schedule_by_route.get(route, []), at, direction=direction)
-        if eta is not None and eta.arrival_at >= at:
-            expected = round((eta.arrival_at - at).total_seconds())
-        elif eta is not None and index > 0:
-            if not periods:
-                return route, str(leg.get("board_stop", board_uid))
-            period = periods[0]
-            expected = wait_for_bus_after_missed(
-                eta.arrival_at, at, period.min_headway_mins, period.max_headway_mins,
-            )[1]
-        elif eta is not None and at - eta.arrival_at <= timedelta(seconds=60):
-            expected = 0
-        elif periods:
-            expected = periods[0].expected_wait_seconds
-        else:
+        wait = _wait_from_live_etas(etas, at, periods, allow_recent_arrival=(index == 0))
+        if wait is None:
             return route, str(leg.get("board_stop", board_uid))
-        at += timedelta(seconds=max(0, expected) + max(0, int(ride_seconds[index])))
+        at += timedelta(seconds=wait[1] + max(0, int(ride_seconds[index])))
     return None
 
 
