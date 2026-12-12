@@ -1,0 +1,681 @@
+﻿from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
+from urllib.parse import quote
+
+from .planner import (Connection, StaticEdge, Transfer, earliest_journey,
+                      estimate_headway_wait, evaluate_live_path, first_missing_live_wait,
+                      find_live_eta, haversine_m,
+                      static_dijkstra, wait_for_bus_after_missed)
+from .repository import BusRepository
+from .sync import sync_static_data
+from .tdx import TDXClient
+
+
+def run_check() -> int:
+    client = TDXClient()
+    if not client.configured:
+        print("尚未設定 TDX 憑證。請設定 TDX_CLIENT_ID、TDX_CLIENT_SECRET 後再執行。")
+        print("本次未送出任何 API 請求。可先執行: python -m bus_optimizer demo")
+        return 2
+    results = client.probe()
+    print("TDX 臺北市公車資料可用性檢查")
+    for result in results:
+        print(f"\n[{result.status}] {result.name}: /{result.path}")
+        if result.count is not None:
+            print(f"  回傳筆數: {result.count}")
+            print(f"  樣本欄位: {', '.join(result.sample_keys or [])}")
+            print(f"  樣本內容: {result.sample}")
+        elif result.detail:
+            print(f"  說明: {result.detail}")
+    okay = sum(r.status == "OK" for r in results)
+    attempted = len(results)
+    total = 7
+    if attempted < total:
+        print(f"\n收到 HTTP 429，已停止後續請求以避免繼續消耗額度（本次檢查 {attempted}/{total} 個端點）。")
+    else:
+        print(f"\n結果: {okay}/{attempted} 項端點成功。")
+    return 0 if okay == attempted else 1
+
+
+def run_demo() -> int:
+    start = datetime(2026, 12, 11, 8, 0, 0)
+    # First bus reaches transfer stop after the 08:12 departure; planner must wait for 08:32.
+    connections = [
+        Connection("208", "A", "B", start + timedelta(minutes=2), start + timedelta(minutes=14)),
+        Connection("251", "B2", "C", start + timedelta(minutes=12), start + timedelta(minutes=25)),
+        Connection("251", "B2", "C", start + timedelta(minutes=32), start + timedelta(minutes=45)),
+    ]
+    result = earliest_journey("A", "C", start, connections,
+                              [Transfer("B", "B2", walk_seconds=60, buffer_seconds=60)])
+    if result is None:
+        print("找不到可行路線")
+        return 1
+    print("Bus Journey Optimizer — 轉乘失敗重算示範")
+    print("起點 A，終點 C，出發 08:00")
+    for leg in result.legs:
+        print(f"{leg.start:%H:%M}–{leg.end:%H:%M}  {leg.kind:4} {leg.route:>4}  {leg.origin} → {leg.destination} ({leg.seconds // 60} 分)")
+    print(f"抵達時間: {result.arrival:%H:%M}")
+    print(f"總旅行時間: {result.total_seconds // 60} 分鐘；候車: {result.waiting_seconds // 60} 分鐘")
+    print(f"轉乘: {result.transfers} 次；錯過班次: {result.missed_departures} 班；錯過後額外等待: {result.extra_wait_seconds // 60} 分鐘")
+    return 0
+
+
+def run_sync() -> int:
+    client = TDXClient()
+    if not client.configured:
+        print("尚未設定 TDX 憑證。請設定 TDX_CLIENT_ID、TDX_CLIENT_SECRET 後再執行。")
+        return 2
+    repository = BusRepository()
+    print("同步臺北市靜態公車資料到 SQLite…")
+    try:
+        counts = sync_static_data(client, repository)
+    except Exception as exc:
+        print(f"同步失敗：{exc}")
+        return 1
+    print(f"路線 {counts['routes']:,} 筆；路線方向 {counts['directions']:,} 組；"
+          f"路線站序 {counts['route_stops']:,} 筆；站牌 {counts['stops']:,} 筆")
+    print(f"資料庫：{repository.path.resolve()}")
+    return 0
+
+
+def run_summary() -> int:
+    summary = BusRepository().summary()
+    if not summary["routes"]:
+        print("本機尚無路線資料，請先執行 python -m bus_optimizer sync")
+        return 1
+    print("本機臺北公車資料摘要")
+    print(f"路線：{summary['routes']:,} 筆")
+    print(f"路線方向：{summary['route_directions']:,} 組")
+    print(f"路線站序：{summary['route_stops']:,} 筆")
+    print(f"站牌：{summary['stops']:,} 筆")
+    print(f"上次同步（UTC）：{summary['last_synced_at']}")
+    return 0
+
+
+def run_stop_search(query: str) -> int:
+    matches = BusRepository().search_stops(query)
+    if not matches:
+        print(f"找不到「{query}」；請先同步資料，或改用較短的站名關鍵字。")
+        return 1
+    print(f"站牌搜尋「{query}」：{len(matches)} 筆")
+    for stop in matches:
+        point = "座標未知"
+        if stop["latitude"] is not None and stop["longitude"] is not None:
+            point = f"{stop['latitude']:.6f}, {stop['longitude']:.6f}"
+        print(f"{stop['name_zh']}  StopUID={stop['stop_uid']}  StationID={stop['station_id']}  {point}")
+    return 0
+
+
+def run_route(route_name: str) -> int:
+    directions = BusRepository().route_directions(route_name)
+    if not directions:
+        print(f"本機找不到路線「{route_name}」；請先執行 sync 或確認路線名稱。")
+        return 1
+    for item in directions:
+        direction_name = "去程" if item["direction"] == 0 else "返程" if item["direction"] == 1 else str(item["direction"])
+        print(f"\n{item['route_name']} {direction_name} — {item['subroute_name']} "
+              f"(RouteUID={item['route_uid']}, SubRouteUID={item['subroute_uid']})")
+        for stop in item["stops"]:
+            print(f"{stop['stop_sequence']:>3}. {stop['stop_name']}  StopUID={stop['stop_uid']}")
+    return 0
+
+
+def run_candidates(origin_query: str, destination_query: str) -> int:
+    repository = BusRepository()
+    origin_matches = repository.search_stops(origin_query, limit=50)
+    destination_matches = repository.search_stops(destination_query, limit=50)
+    if not origin_matches or not destination_matches:
+        print("找不到起點或終點站牌。請先同步資料，並使用 stops <站名> 確認可用站名。")
+        return 1
+    candidates = repository.find_static_candidates(origin_query, destination_query, limit=10)
+    if not candidates:
+        print("靜態站序中找不到直達或一段轉乘候選路線。")
+        return 1
+    print(f"靜態路線候選：{origin_query} → {destination_query}")
+    print("排序依轉乘次數及路線站數；目前尚未估算候車、步行或抵達時間。")
+    for index, candidate in enumerate(candidates, start=1):
+        transfer_label = "直達" if candidate["transfers"] == 0 else "轉乘 1 次"
+        print(f"\n{index}. {transfer_label}（約 {candidate['stop_count']} 個站間）")
+        for leg_index, leg in enumerate(candidate["legs"], start=1):
+            direction = "去程" if leg["direction"] == 0 else "返程" if leg["direction"] == 1 else str(leg["direction"])
+            print(f"   搭 {leg['route_name']} {direction}：{leg['board_stop']} → {leg['alight_stop']} "
+                  f"({leg['stops']} 站間)")
+            if leg_index == 1 and candidate["transfers"]:
+                print(f"   轉乘站位：{candidate['transfer_arrival_stop']} → "
+                      f"{candidate['transfer_boarding_stop']} (StationID={candidate['transfer_station_id']})")
+    return 0
+
+
+def _build_static_graph(repository: BusRepository):
+    nodes, segments = repository.static_graph()
+    by_uid = {node["stop_uid"]: node for node in nodes}
+    edges: list[StaticEdge] = []
+    for segment in segments:
+        a, b = by_uid.get(segment["origin"]), by_uid.get(segment["destination"])
+        if not a or not b or None in (a["latitude"], a["longitude"], b["latitude"], b["longitude"]):
+            continue
+        distance = haversine_m(a["latitude"], a["longitude"], b["latitude"], b["longitude"])
+        seconds = max(30, round(distance * 1.35 / (16_000 / 3_600)) + 15)
+        edges.append(StaticEdge(segment["origin"], segment["destination"], seconds,
+                                "bus", segment["route"], distance, segment["direction"]))
+    buckets: dict[tuple[int, int], list[dict]] = {}
+    for node in nodes:
+        lat, lon = node["latitude"], node["longitude"]
+        if lat is not None and lon is not None:
+            buckets.setdefault((int(lat / 0.003), int(lon / 0.0035)), []).append(node)
+    walk_pairs: set[tuple[str, str]] = set()
+    for node in nodes:
+        lat, lon = node["latitude"], node["longitude"]
+        if lat is None or lon is None:
+            continue
+        y, x = int(lat / 0.003), int(lon / 0.0035)
+        nearby = []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                for other in buckets.get((y + dy, x + dx), ()):
+                    if other["stop_uid"] == node["stop_uid"]:
+                        continue
+                    distance = haversine_m(lat, lon, other["latitude"], other["longitude"])
+                    if distance <= 350:
+                        nearby.append((distance, other))
+        for distance, other in sorted(nearby, key=lambda pair: pair[0])[:4]:
+            pair = tuple(sorted((node["stop_uid"], other["stop_uid"])))
+            if pair in walk_pairs:
+                continue
+            walk_pairs.add(pair)
+            seconds = max(30, round(distance / 1.2))
+            edges.extend((StaticEdge(pair[0], pair[1], seconds, "walk", distance_m=distance),
+                          StaticEdge(pair[1], pair[0], seconds, "walk", distance_m=distance)))
+    return by_uid, edges, walk_pairs
+
+
+def run_plan(origin_query: str, destination_query: str, *,
+             route_filter: list[str] | None = None,
+             via_filter: list[str] | None = None,
+             limit: int = 3) -> int:
+    """Score the best topology candidates using current ETA plus estimated movement."""
+    repository = BusRepository()
+    if not repository.search_stops(origin_query, limit=50):
+        print("找不到起點站牌；請先用 stops 確認站名。")
+        return 1
+    if not repository.search_stops(destination_query, limit=50):
+        print("找不到終點站牌；請先用 stops 確認站名。")
+        return 1
+
+    # Keep candidates as the only source of route combinations; never let a
+    # graph path invent additional lines that the candidates command omits.
+    candidates = repository.find_static_candidates(
+        origin_query, destination_query, max_transfers=1, limit=50,
+    )
+    route_filter = route_filter or []
+    via_filter = via_filter or []
+    if route_filter:
+        candidates = [candidate for candidate in candidates
+                      if [leg["route_name"] for leg in candidate["legs"]] == route_filter]
+    if via_filter:
+        def visits(candidate: dict, query: str) -> bool:
+            needle = query.casefold()
+            names = [candidate.get("transfer_arrival_stop", ""),
+                     candidate.get("transfer_boarding_stop", "")]
+            return any(needle in str(name).casefold() for name in names)
+        candidates = [candidate for candidate in candidates
+                      if all(visits(candidate, query) for query in via_filter)]
+    candidates = candidates[:max(1, min(limit, 10))]
+    if not candidates:
+        print("候選中沒有符合指定路線／轉乘站的走法；可先用 candidates 檢查可行組合。")
+        return 1
+
+    client = TDXClient()
+    if not client.configured:
+        print("plan 的即時候車估算需要 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET；請設定環境變數或 .env。")
+        return 2
+    try:
+        payload = client.get("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
+    except HTTPError as exc:
+        code = exc.code
+        detail = exc.read().decode("utf-8", errors="replace")[:240]
+        exc.close()
+        print(f"TDX 即時 ETA 查詢失敗（HTTP {code}）：{detail or '無錯誤說明'}")
+        return 1
+    except Exception as exc:
+        print(f"TDX 即時 ETA 查詢失敗：{exc}")
+        return 1
+
+    fetched_at = datetime.now().astimezone()
+    rows = payload if isinstance(payload, list) else [payload]
+    eta_by_route = _index_citywide_eta(
+        [row for row in rows if isinstance(row, dict)], candidates, fetched_at,
+    )
+    by_uid, edges, _ = _build_static_graph(repository)
+    start_at = datetime.now().astimezone()
+    print(f"候選即時行程：{origin_query} → {destination_query}；出發 {start_at:%H:%M:%S}")
+    print("只評估 candidates 產生的路線；ETA 依該段 RouteUID、StopUID 與方向比對。")
+    print("行駛時間沿用座標估值（路徑倍率 1.35、平均 16 km/h、每站停靠 15 秒）；步行速度 1.2 m/s。")
+
+    for index, candidate in enumerate(candidates, start=1):
+        legs = candidate["legs"]
+        route_chain = " → ".join(leg["route_name"] for leg in legs)
+        rides = [_ride_seconds_for_candidate(leg, edges) for leg in legs]
+        if any(seconds is None for seconds in rides):
+            print(f"\n{index}. {route_chain}：本機站序／座標不足，無法估行駛時間。")
+            continue
+        walks = [0]
+        for leg_index in range(1, len(legs)):
+            walks.append(_walk_seconds_between_stops(
+                by_uid.get(legs[leg_index - 1]["alight_stop_uid"]),
+                by_uid.get(legs[leg_index]["board_stop_uid"]),
+            ))
+        schedules = {}
+        for leg in legs:
+            cached = repository.get_schedule(leg["route_name"])
+            schedules[leg["route_name"]] = cached["rows"] if cached else []
+        estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
+        movement = sum(rides) + sum(walks)
+        print(f"\n{index}. {route_chain}；轉乘 {candidate['transfers']} 次；"
+              f"移動估算 {movement // 60} 分 {movement % 60} 秒")
+        if estimate is None:
+            missing = first_missing_live_wait(legs, rides, walks, eta_by_route, schedules, start_at)
+            if missing:
+                print(f"   無法計算完整抵達時間：{missing[0]}／{missing[1]} 沒有可用 ETA 或適用班距。")
+            for leg_index, leg in enumerate(legs):
+                direction = "去程" if leg["direction"] == 0 else "返程"
+                print(f"   {leg['route_name']} {direction}：{leg['board_stop']} → {leg['alight_stop']}；"
+                      f"行駛約 {rides[leg_index] // 60} 分")
+            continue
+
+        elapsed = int((estimate.arrival_at - start_at).total_seconds())
+        print(f"   預計抵達 {estimate.arrival_at:%H:%M:%S}；總計 {elapsed // 60} 分 "
+              f"{elapsed % 60} 秒；候車期望 {estimate.wait_expected_seconds // 60} 分 "
+              f"{estimate.wait_expected_seconds % 60} 秒。")
+        for leg, detail in zip(legs, estimate.leg_details):
+            direction = "去程" if leg["direction"] == 0 else "返程"
+            print(f"   {detail['route_name']} {direction}：等 {detail['wait_expected_seconds'] // 60} 分 "
+                  f"{detail['wait_expected_seconds'] % 60} 秒 [{detail['wait_source']}]；"
+                  f"搭乘約 {detail['ride_seconds'] // 60} 分")
+    print("TDX ETA 為目前快照；行駛時間仍是座標估值。出發與轉乘方向皆由 candidate 站序確定。")
+    return 0
+
+
+def _ride_seconds_for_candidate(leg: dict, edges: list[StaticEdge]) -> int | None:
+    route_edges = [edge for edge in edges if edge.kind == "bus"
+                   and edge.route == leg["route_name"] and edge.direction == leg["direction"]]
+    ride = static_dijkstra([leg["board_stop_uid"]], [leg["alight_stop_uid"]], route_edges,
+                           max_transfers=0)
+    return ride.total_seconds if ride else None
+
+
+def _walk_seconds_between_stops(first: dict | None, second: dict | None) -> int:
+    if not first or not second or first["stop_uid"] == second["stop_uid"]:
+        return 0
+    if None in (first["latitude"], first["longitude"], second["latitude"], second["longitude"]):
+        return 90
+    distance = haversine_m(first["latitude"], first["longitude"],
+                           second["latitude"], second["longitude"])
+    return max(30, round(distance / 1.2))
+
+
+def _index_citywide_eta(rows: list[dict], candidates: list[dict],
+                        fetched_at: datetime) -> dict[str, tuple[list[dict], datetime]]:
+    """Index one Taipei-wide TDX ETA snapshot by the routes used by candidates."""
+    name_by_uid: dict[str, str] = {}
+    for candidate in candidates:
+        for leg in candidate["legs"]:
+            if leg.get("route_uid"):
+                name_by_uid[str(leg["route_uid"])] = str(leg["route_name"])
+
+    candidate_names = set(name_by_uid.values())
+    by_route: dict[str, list[dict]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        route_name = row.get("RouteName") or {}
+        if isinstance(route_name, dict):
+            route_name = route_name.get("Zh_tw") or route_name.get("En") or ""
+        route = name_by_uid.get(str(row.get("RouteUID") or ""), str(route_name))
+        if route in candidate_names:
+            by_route.setdefault(route, []).append(row)
+    return {route: (route_rows, fetched_at) for route, route_rows in by_route.items()}
+
+
+def _route_eta_matches(row: dict, stop_uids: set[str], route_uids: set[str],
+                       route_names: set[str], direction: int | None = None) -> bool:
+    if str(row.get("StopUID") or "") not in stop_uids:
+        return False
+    if direction is not None:
+        try:
+            if int(row.get("Direction")) != direction:
+                return False
+        except (TypeError, ValueError):
+            return False
+    row_uid = str(row.get("RouteUID") or "")
+    route_name = row.get("RouteName") or {}
+    if isinstance(route_name, dict):
+        route_name = route_name.get("Zh_tw") or route_name.get("En") or ""
+    if route_uids and row_uid:
+        return row_uid in route_uids
+    return str(route_name) in route_names
+
+
+def _select_route_stops(patterns: list[dict], stop_uids: set[str],
+                        direction: int | None = None) -> list[dict]:
+    """Resolve a station-name match to exact route/direction StopUID records."""
+    selected: dict[tuple[str, int, str], dict] = {}
+    for pattern in patterns:
+        pattern_direction = int(pattern["direction"])
+        if direction is not None and pattern_direction != direction:
+            continue
+        for stop in pattern.get("stops", []):
+            stop_uid = str(stop.get("stop_uid") or "")
+            if stop_uid not in stop_uids:
+                continue
+            key = (str(pattern.get("route_uid") or ""), pattern_direction, stop_uid)
+            selected[key] = {
+                "route_uid": key[0], "route_name": pattern.get("route_name", ""),
+                "direction": pattern_direction, "stop_uid": stop_uid,
+                "stop_name": stop.get("stop_name", ""),
+            }
+    return list(selected.values())
+
+
+def run_live_eta(stop_query: str, requested_routes: list[str],
+                 direction: int | None = None) -> int:
+    """Print current TDX ETAs for selected routes at matching local stops."""
+    repository = BusRepository()
+    stops = repository.search_stops(stop_query, limit=100)
+    if not stops:
+        print(f"找不到站牌「{stop_query}」；可先用 stops 查詢本站名稱。")
+        return 1
+
+    stop_uids = {str(stop["stop_uid"]) for stop in stops}
+    stop_by_uid = {str(stop["stop_uid"]): stop for stop in stops}
+    resolved_routes: list[tuple[str, set[str], set[str], list[dict]]] = []
+    for requested in requested_routes:
+        patterns = repository.route_directions(requested)
+        route_uids = {str(item["route_uid"]) for item in patterns if item.get("route_uid")}
+        route_names = {str(item[key]) for item in patterns for key in ("route_name", "subroute_name")
+                       if item.get(key)}
+        route_stops = _select_route_stops(patterns, stop_uids, direction)
+        if not patterns:
+            route_names.add(requested)
+            route_stops = [{"route_uid": "", "route_name": requested,
+                            "direction": None, "stop_uid": stop_uid,
+                            "stop_name": stop_by_uid[stop_uid]["name_zh"]}
+                           for stop_uid in stop_uids]
+        if not route_stops:
+            suffix = f"方向 {direction}" if direction is not None else "所選方向"
+            print(f"路線 {requested} 未經過符合「{stop_query}」的站牌（{suffix}）。")
+        resolved_routes.append((requested, route_uids, route_names, route_stops))
+    if not any(route_stops for _, _, _, route_stops in resolved_routes):
+        return 1
+
+    client = TDXClient()
+    if not client.configured:
+        print("即時 ETA 需要 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET；請設定環境變數或 .env。")
+        return 2
+    fetched_at = datetime.now().astimezone()
+    try:
+        payload = client.get("EstimatedTimeOfArrival/City/Taipei", max_429_retries=0)
+    except HTTPError as exc:
+        status_code = exc.code
+        detail = exc.read().decode("utf-8", errors="replace")[:240]
+        exc.close()
+        print(f"TDX 即時 ETA 查詢失敗（HTTP {status_code}）：{detail or '無錯誤說明'}")
+        return 1
+    except Exception as exc:
+        print(f"TDX 即時 ETA 查詢失敗：{exc}")
+        return 1
+
+    rows = payload if isinstance(payload, list) else [payload]
+    rows = [row for row in rows if isinstance(row, dict)]
+    direction_text = "去程" if direction == 0 else "返程" if direction == 1 else "雙方向"
+    print(f"即時站牌 ETA：{stop_query}；查詢 {len(requested_routes)} 條路線（{direction_text}）；" 
+          f"臺北市批次資料 {len(rows)} 筆，抓取時間 {fetched_at:%H:%M:%S}。")
+    matched_count = 0
+    status_labels = {
+        0: "正常預估", 1: "尚未發車", 2: "交管不停靠",
+        3: "末班車已過", 4: "今日有營運資料", 5: "其他狀態",
+    }
+    for requested, route_uids, route_names, route_stops in resolved_routes:
+        for route_stop in route_stops:
+            stop = stop_by_uid.get(route_stop["stop_uid"], {})
+            print(f"\n站牌：{route_stop['stop_name']}（StopUID={route_stop['stop_uid']}，"
+                  f"StationID={stop.get('station_id', '')}）")
+            matches = [row for row in rows if _route_eta_matches(
+                row, {route_stop["stop_uid"]}, route_uids, route_names,
+                route_stop["direction"],
+            )]
+            matches.sort(key=lambda row: (
+                int(row.get("EstimateTime")) if str(row.get("EstimateTime", "")).lstrip("-").isdigit()
+                and int(row.get("EstimateTime")) >= 0 else 10**12,
+            ))
+            if not matches:
+                suffix = f"方向 {route_stop['direction']}" if route_stop["direction"] is not None else ""
+                print(f"  {requested} {suffix}：此路線方向在此站沒有回傳 ETA。")
+                continue
+            for row in matches:
+                matched_count += 1
+                route_name = row.get("RouteName") or requested
+                if isinstance(route_name, dict):
+                    route_name = route_name.get("Zh_tw") or route_name.get("En") or requested
+                try:
+                    status = int(row.get("StopStatus", 0))
+                except (TypeError, ValueError):
+                    status = -1
+                try:
+                    seconds = int(row.get("EstimateTime"))
+                except (TypeError, ValueError):
+                    seconds = -1
+                row_direction = row.get("Direction", "?")
+                if status == 0 and seconds >= 0:
+                    eta_at = fetched_at + timedelta(seconds=seconds)
+                    eta_text = f"約 {seconds // 60} 分 {seconds % 60} 秒後（約 {eta_at:%H:%M:%S}）"
+                else:
+                    eta_text = status_labels.get(status, "狀態未知")
+                    if seconds >= 0:
+                        eta_text += f"；資料 ETA {seconds // 60} 分 {seconds % 60} 秒"
+                data_time = row.get("DataTime") or row.get("UpdateTime") or row.get("SrcUpdateTime")
+                freshness = f"；資料時間 {data_time}" if data_time else ""
+                print(f"  {route_name} 方向 {row_direction}：{eta_text}{freshness}")
+    if matched_count == 0:
+        print("指定站牌與路線沒有符合的 ETA 資料；也可能是目前無車、該方向未營運或 TDX 尚未更新。")
+        return 1
+    print("時間是 TDX 預估值；狀態非「正常預估」的資料不應視為可搭班車。")
+    return 0
+
+
+def run_live_plan(origin_query: str, destination_query: str, *,
+                 route_filter: list[str] | None = None,
+                 via_filter: list[str] | None = None,
+                 limit: int = 3) -> int:
+    return run_plan(origin_query, destination_query, route_filter=route_filter,
+                    via_filter=via_filter, limit=limit)
+
+
+def run_schedule(route_name: str, *, refresh: bool = False) -> int:
+    """Fetch and cache one route's TDX schedule, exposing its actual format."""
+    repository = BusRepository()
+    cached = repository.get_schedule(route_name)
+    if cached and not refresh:
+        rows = cached["rows"]
+        fetched_at = cached["fetched_at"]
+        print("使用本機班表快取；加 --refresh 可重新向 TDX 取得。")
+    else:
+        client = TDXClient()
+        if not client.configured:
+            print("請先設定 TDX_CLIENT_ID 與 TDX_CLIENT_SECRET（環境變數或專案 .env）。")
+            return 2
+        path = f"Schedule/City/Taipei/{quote(route_name, safe='')}"
+        try:
+            payload = client.get(path)
+            count = repository.save_schedule(route_name, payload)
+            rows = payload if isinstance(payload, list) else [payload]
+            fetched_at = repository.get_schedule(route_name)["fetched_at"]
+        except Exception as exc:
+            print(f"取得班表失敗：{type(exc).__name__}: {exc}")
+            print("如果是 HTTP 403，通常代表此 API 不在目前金鑰方案權限內；HTTP 429 則是頻率限制。")
+            return 1
+    rows = [row for row in rows if isinstance(row, dict)]
+    if not rows:
+        print(f"路線 {route_name} 沒有可用班表資料；未覆蓋先前快取。")
+        return 1
+    timetables = [trip for row in rows for trip in row.get("Timetables", [])
+                  if isinstance(trip, dict)]
+    frequencies = [period for row in rows for period in row.get("Frequencys", [])
+                   if isinstance(period, dict)]
+    stop_times = [stop_time for trip in timetables for stop_time in trip.get("StopTimes", [])
+                  if isinstance(stop_time, dict)]
+    stop_uids = {str(row.get("StopUID")) for row in stop_times if row.get("StopUID")}
+    trip_ids = {str(trip.get("TripID")) for trip in timetables if trip.get("TripID")}
+    day_names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    service_days = {day for item in [*timetables, *frequencies]
+                    for day, active in (item.get("ServiceDay") or {}).items() if active}
+    print(f"TDX 路線班表：{route_name}")
+    print(f"路線方向資料列：{len(rows)}；固定時刻班次：{len(timetables)}；班距時段：{len(frequencies)}")
+    print(f"固定時刻涵蓋站牌：{len(stop_uids)}；班次代碼：{len(trip_ids)}")
+    print("資料涵蓋星期：" + (", ".join(day for day in day_names if day in service_days) or "未標示"))
+    for row in rows:
+        route_name_value = row.get("SubRouteName", {})
+        if isinstance(route_name_value, dict):
+            route_name_value = route_name_value.get("Zh_tw", "")
+        print(f"方向 {row.get('Direction', '?')}／子路線 {route_name_value}；外層欄位：{', '.join(sorted(row))}")
+    if timetables:
+        trip = timetables[0]
+        stops = trip.get("StopTimes", [])
+        print(f"固定時刻樣本：TripID={trip.get('TripID')}，此班次資料含 {len(stops)} 個站序時間")
+        if stops:
+            stop = stops[0]
+            print(f"  StopSequence={stop.get('StopSequence')} StopUID={stop.get('StopUID')} "
+                  f"ArrivalTime={stop.get('ArrivalTime')} DepartureTime={stop.get('DepartureTime')}")
+    if frequencies:
+        frequency = frequencies[0]
+        active = [day for day in day_names if (frequency.get("ServiceDay") or {}).get(day)]
+        print(f"班距樣本：{frequency.get('StartTime')}–{frequency.get('EndTime')}，"
+              f"{frequency.get('MinHeadwayMins')}–{frequency.get('MaxHeadwayMins')} 分鐘，"
+              f"適用：{', '.join(active) or '未標示'}")
+    try:
+        fetched = datetime.fromisoformat(fetched_at)
+        if fetched.tzinfo is None:
+            fetched = fetched.replace(tzinfo=timezone.utc)
+        age_seconds = max(0, int((datetime.now(timezone.utc) - fetched.astimezone(timezone.utc)).total_seconds()))
+        age_hours, remainder = divmod(age_seconds, 3600)
+        age_minutes = remainder // 60
+        age_label = f"約 {age_hours} 小時 {age_minutes} 分鐘前"
+    except (TypeError, ValueError):
+        age_label = "時間無法解析"
+    source_updates = sorted({str(row["UpdateTime"]) for row in rows if row.get("UpdateTime")})
+    print(f"本機抓取時間（UTC）：{fetched_at}（{age_label}）")
+    if source_updates:
+        print("TDX 資料來源 UpdateTime：" + ", ".join(source_updates))
+    print("快取時間只代表本機何時抓取；班表是靜態資料，數小時未刷新不等於資料已過期。")
+    if frequencies:
+        print("候車可先依班距估算；固定時刻若只含起站，還需站間時間才能推估中途站到站班次。")
+    elif not timetables:
+        print("班表內容未辨識；原始 JSON 已保留，尚不計算候車時間。")
+    return 0
+
+
+def run_wait_estimate(route_name: str, at_text: str | None = None) -> int:
+    repository = BusRepository()
+    cached = repository.get_schedule(route_name)
+    if not cached:
+        print(f"找不到路線 {route_name} 的本機班表；請先執行 python -m bus_optimizer schedule {route_name}")
+        return 1
+    try:
+        at = datetime.fromisoformat(at_text) if at_text else datetime.now().astimezone()
+    except ValueError:
+        print("時間格式無效；請使用 YYYY-MM-DDTHH:MM，例如 2026-12-14T08:10。")
+        return 2
+    if at.tzinfo is None:
+        at = at.astimezone()
+    estimates = estimate_headway_wait(cached["rows"], at)
+    print(f"路線 {route_name} 的班距候車估算（本機快取；時間 {at.isoformat()}）：")
+    if not estimates:
+        print("這個星期與時段沒有符合的班距資料；可能是未營運時段或來源未提供班距。")
+        return 1
+    for estimate in estimates:
+        def minutes(seconds: int) -> str:
+            return f"{seconds // 60} 分 {seconds % 60} 秒"
+        print(f"方向 {estimate.direction}，適用班距 {estimate.start_time}–{estimate.end_time}："
+              f"每班 {estimate.min_headway_mins:g}–{estimate.max_headway_mins:g} 分鐘")
+        print(f"  理論候車範圍：{minutes(estimate.min_wait_seconds)}–{minutes(estimate.max_wait_seconds)}；"
+              f"期望候車：約 {minutes(estimate.expected_wait_seconds)}")
+    print("此為依班距推算的期望值，不是下一班車的確切發車或到站時間；不含延誤與班車不均。")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Taipei bus journey optimizer MVP")
+    parser.add_argument("command", choices=["check", "demo", "sync", "summary", "stops", "route", "candidates", "plan", "schedule", "wait", "eta", "live"],
+                        help="check TDX, sync local data, inspect stops/routes, or run a demo")
+    parser.add_argument("query", nargs="*", help="stop keyword(s), or route name")
+    parser.add_argument("--refresh", action="store_true", help="force-refresh the route schedule from TDX")
+    parser.add_argument("--at", help="local date/time for offline headway analysis (wait command only)")
+    parser.add_argument("--direction", choices=("0", "1"), help="ETA 查詢方向：0=去程，1=返程")
+    parser.add_argument("--route", dest="route_filter", action="append",
+                        help="限制 plan/live 的公車路線；可重複輸入並依順序指定轉乘路線")
+    parser.add_argument("--via", dest="via_filter", action="append",
+                        help="限制 plan/live 經過的轉乘站；可重複輸入")
+    parser.add_argument("--alternatives", type=int, default=3,
+                        help="plan/live 顯示幾個 candidates 方案（預設 3）")
+    args = parser.parse_args()
+    if args.command == "check":
+        return run_check()
+    if args.command == "demo":
+        return run_demo()
+    if args.command == "sync":
+        return run_sync()
+    if args.command == "summary":
+        return run_summary()
+    if args.command == "stops":
+        if len(args.query) != 1:
+            parser.error('stops 命令需要一個站名關鍵字，例如：stops "台北車站(公園)"')
+        return run_stop_search(args.query[0])
+    if args.command == "route":
+        if len(args.query) != 1:
+            parser.error("route 命令需要路線名稱，例如：route 234")
+        return run_route(args.query[0])
+    if args.command == "candidates":
+        if len(args.query) != 2:
+            parser.error('candidates 命令需要起點和終點站名，例如：candidates "台北車站(公園)" "市政府"')
+        return run_candidates(args.query[0], args.query[1])
+    if args.command == "plan":
+        if len(args.query) != 2:
+            parser.error('plan 需要起點與終點站名，例如：plan "捷運永春站(忠孝)" "臺灣科技大學"')
+        if args.at:
+            parser.error("plan 使用目前即時 ETA，不接受 --at；離線班距分析請用 wait。")
+        if args.direction:
+            parser.error("plan 會依 candidates 每段路線的站序自動決定方向，不接受 --direction。")
+        return run_plan(args.query[0], args.query[1], route_filter=args.route_filter,
+                        via_filter=args.via_filter, limit=args.alternatives)
+    if args.command == "live":
+        if len(args.query) != 2:
+            parser.error('live 需要起點與終點站名，例如：live "捷運永春站(忠孝)" "臺灣科技大學"')
+        if args.at:
+            parser.error("live 使用即時 ETA，出發時間固定為現在，不接受 --at。")
+        if args.direction:
+            parser.error("live 會依 candidates 每段路線的站序自動決定方向，不接受 --direction。")
+        return run_live_plan(args.query[0], args.query[1], route_filter=args.route_filter,
+                             via_filter=args.via_filter, limit=args.alternatives)
+    if args.command == "schedule":
+        if len(args.query) != 1:
+            parser.error("schedule 需要一個路線名稱或路線編號，例如：schedule 284")
+        return run_schedule(args.query[0], refresh=args.refresh)
+    if args.command == "wait":
+        if len(args.query) != 1:
+            parser.error("wait 需要一個已快取班表的路線，例如：wait 284 --at 2026-12-14T08:10")
+        return run_wait_estimate(args.query[0], args.at)
+    if args.command == "eta":
+        if len(args.query) < 2:
+            parser.error('eta 需要站牌名稱及至少一條路線，例如：eta "捷運永春站(忠孝)" 284 611')
+        if args.at:
+            parser.error("eta 使用目前的即時 ETA，不接受 --at。")
+        return run_live_eta(args.query[0], args.query[1:],
+                            int(args.direction) if args.direction is not None else None)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
