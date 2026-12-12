@@ -16,11 +16,11 @@ python -m backend summary
 python -m backend stops "台北車站(公園)"
 python -m backend route 234
 python -m backend candidates "台北車站(公園)" "市政府"
-python -m backend plan "捷運永春站(忠孝)" "284" "吳興街口" "基隆路幹線" "臺灣科技大學"
+python -m backend plan "起點站牌" "公車1" "轉乘站牌" "公車2" "終點站牌"
 python -m backend schedule 284
 python -m backend wait 284 --at 2026-12-14T08:10
-python -m backend eta "捷運永春站(忠孝)" 284 611 --direction 0
-python -m backend live "捷運永春站(忠孝)" "臺灣科技大學"
+python -m backend eta "站牌名稱" 284 611 --direction 0
+python -m backend live "起點站牌" "終點站牌"
 python -m backend demo
 python -m unittest discover -s tests -v
 ```
@@ -34,7 +34,7 @@ python -m pip install -e ".[ui]"
 python -m streamlit run frontend/app.py
 ```
 
-目前前端提供可拖曳、縮放的 OpenStreetMap 台北地圖，並從本機 SQLite 顯示有座標的站牌群集；起點與終點欄位可依部分站名搜尋並選擇匹配站牌。地圖底圖需要網路；live 方案卡片與點選路線高亮會在後續階段接上。
+目前前端提供可拖曳、縮放的 OpenStreetMap 台北地圖，從本機 SQLite 顯示站牌群集，點擊單一站牌可查看站名；起點與終點欄位支援即時篩選站名。導航按鈕目前停用，live 方案卡片與點選路線高亮會在後續階段接上。地圖底圖需要網路。
 
 `check` 會逐項檢查路線、路線站序、站牌、路線形狀、ETA、車輛動態與班表 API，輸出 HTTP 結果、筆數與欄位樣本。此檢查會向 TDX 發出請求；需先設定會員 API 憑證。憑證可放在未提交的本機 `.env` 或環境變數。
 
@@ -42,7 +42,7 @@ Python 3.13+ 的預設 TLS 嚴格模式可能拒絕缺少 Subject Key Identifier
 
 `candidates <起點> <終點>` 只負責列出靜態候選，不作即時排序。`live <起點> <終點>` 保留候選路線搜尋，先以靜態移動時間篩掉明顯繞遠方案，再用一份台北市 ETA 快照評估並依預計抵達時間排序；最多檢視 50 個候選，可用 `--alternatives N`、`--route`、`--via` 篩選。`--eta-only`（別名 `--complete-only`）會隱藏無法完整估算候車時間的方案。靜態門檻目前是最快候選加上 5 分鐘或 35%（取較大值），可在 `backend/__main__.py` 調整。
 
-`plan` 接受固定的站點／路線序列：`plan <起點> <公車1> <轉乘站1> [<公車2> <轉乘站2> ...] <終點>`。例如 `plan "捷運永春站(忠孝)" 284 "吳興街口" "基隆路幹線" "臺灣科技大學"` 會嚴格依序搭 284 到吳興街口，再搭基隆路幹線到終點，不會替換路線。方向由該路線的站序決定。ETA 會比對指定路線、StopUID、方向；若轉乘站目前的最近一班趕不上，會沿同方向上游站序用 ETA 加估算車程推測下一班。這是推估值，TDX 不一定提供多筆車輛 ETA。站名建議用雙引號包住。
+`plan` 接受固定的站點／路線序列：`plan <起點> <公車1> <轉乘站1> [<公車2> <轉乘站2> ...] <終點>`。它會嚴格依序搭乘指定路線，不會替換路線。方向由該路線的站序決定。ETA 會比對指定路線、StopUID、方向；若轉乘站目前的最近一班趕不上，會沿同方向上游站序用 ETA 加估算車程推測下一班。這是推估值，TDX 不一定提供多筆車輛 ETA。站名建議用雙引號包住。
 
 ## MVP 範圍與限制
 

@@ -65,11 +65,11 @@ class PlannerTests(unittest.TestCase):
     def test_eta_stop_resolution_uses_route_stops_and_direction(self):
         patterns = [{
             "route_uid": "R284", "route_name": "284", "direction": 0,
-            "stops": [{"stop_uid": "S1", "stop_name": "永春"},
+            "stops": [{"stop_uid": "S1", "stop_name": "測試起點"},
                       {"stop_uid": "S2", "stop_name": "市政府"}],
         }, {
             "route_uid": "R284", "route_name": "284", "direction": 1,
-            "stops": [{"stop_uid": "S3", "stop_name": "永春"}],
+            "stops": [{"stop_uid": "S3", "stop_name": "測試起點"}],
         }]
         self.assertEqual([row["stop_uid"] for row in _select_route_stops(patterns, {"S1", "S3"}, 0)], ["S1"])
         self.assertEqual([row["stop_uid"] for row in _select_route_stops(patterns, {"S1", "S3"}, 1)], ["S3"])
@@ -281,9 +281,9 @@ class PlannerTests(unittest.TestCase):
         now = datetime(2026, 12, 14, 8, 10, tzinfo=timezone.utc)
         missing = first_missing_live_wait([
             {"route_name": "NoData", "direction": 1, "board_stop_uid": "S1",
-             "board_stop": "永春站"}
+             "board_stop": "測試起點站"}
         ], [600], [0], {}, {}, now)
-        self.assertEqual(missing, ("NoData", "永春站"))
+        self.assertEqual(missing, ("NoData", "測試起點站"))
 
     def test_fixed_route_leg_direction_is_derived_from_stop_order(self):
         nodes = {"S": {"station_id": "A"}, "M": {"station_id": "B"},

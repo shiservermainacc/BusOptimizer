@@ -10,7 +10,7 @@ from pathlib import Path
 
 import folium
 import streamlit as st
-from folium.plugins import FastMarkerCluster
+from folium.plugins import MarkerCluster
 from streamlit.components.v1 import html
 
 from backend.repository import DEFAULT_DB_PATH, BusRepository
@@ -28,42 +28,20 @@ def load_mapped_stops(database_path: str) -> tuple[list[dict], str]:
     return stops, str(summary["last_synced_at"])
 
 
-@st.cache_data(ttl=300)
-def search_stop_names(database_path: str, query: str) -> list[str]:
-    """Return unique station names matching a partial user query."""
-    if len(query.strip()) < 2:
-        return []
-    matches = BusRepository(database_path).search_stops(query, limit=100)
-    return list(dict.fromkeys(
-        str(stop["name_zh"]).strip()
-        for stop in matches
-        if stop.get("name_zh") and str(stop["name_zh"]).strip()
-    ))
+@st.cache_data(ttl=300, show_spinner="載入站名選項…")
+def load_station_names(database_path: str) -> list[str]:
+    return BusRepository(database_path).stop_names()
 
 
-def station_search_column(database_path: str, *, title: str, query_key: str,
-                          choice_key: str) -> str | None:
-    st.markdown(f"**{title}**")
-    query = st.text_input(
-        title,
-        placeholder="輸入站牌名稱，例如：捷運永春站",
-        key=query_key,
-        label_visibility="collapsed",
-    )
-    names = search_stop_names(database_path, query)
-    if len(query.strip()) < 2:
-        st.caption("請輸入至少 2 個字，再從符合的站名中選擇。")
-        return None
-    if not names:
-        st.caption("沒有找到符合的站名；請確認名稱或先同步站牌資料。")
-        return None
+def station_search(station_names: list[str], *, label: str, key: str) -> str | None:
+    """Inline searchable selector backed by all distinct local stop names."""
     return st.selectbox(
-        f"{title}搜尋結果",
-        options=names,
+        label,
+        options=station_names,
         index=None,
-        placeholder="選擇站牌",
-        key=f"{choice_key}:{query.strip()}",
-        label_visibility="collapsed",
+        placeholder="輸入站名搜尋，例如：臺灣科技大學",
+        key=key,
+        filter_mode="contains",
     )
 
 
@@ -78,17 +56,21 @@ def build_stop_map(stops: list[dict]) -> folium.Map:
         control_scale=True,
         prefer_canvas=True,
     )
-    locations = [
-        [float(stop["latitude"]), float(stop["longitude"])]
-        for stop in stops
-        if stop.get("latitude") is not None and stop.get("longitude") is not None
-    ]
-    FastMarkerCluster(
-        data=locations,
+    station_cluster = MarkerCluster(
         name="公車站牌",
         maxClusterRadius=38,
         show=True,
     ).add_to(map_view)
+    locations = []
+    for stop in stops:
+        if stop.get("latitude") is None or stop.get("longitude") is None:
+            continue
+        location = [float(stop["latitude"]), float(stop["longitude"])]
+        locations.append(location)
+        stop_name = str(stop.get("name_zh") or "公車站牌")
+        marker = folium.Marker(location=location, tooltip=stop_name)
+        folium.Popup(stop_name, max_width=260).add_to(marker)
+        marker.add_to(station_cluster)
     if locations:
         south = min(point[0] for point in locations)
         north = max(point[0] for point in locations)
@@ -111,6 +93,7 @@ def main() -> None:
 
     if st.button("重新載入站牌"):
         load_mapped_stops.clear()
+        load_station_names.clear()
         st.rerun()
 
     with st.spinner("載入台北公車站牌…"):
@@ -126,17 +109,22 @@ def main() -> None:
     st.caption(f"\u5df2\u5c07 {linked_stop_records:,} \u7b46\u8def\u7dda\u7ad9\u724c\u8cc7\u6599\u4f9d\u7ad9\u4f4d\u8207\u5ea7\u6a19\u5408\u4f75\uff1b\u5730\u5716\u7fa4\u96c6\u6578\u4ee3\u8868\u9644\u8fd1\u4e0d\u540c\u7ad9\u4f4d\u6578\u3002")
 
     st.subheader("搜尋公車站牌")
-    st.caption("輸入起點與終點站名，從符合的站牌中選擇。")
-    origin_col, destination_col = st.columns(2)
+    st.caption("在起點或終點欄位直接輸入站名，符合的站點會立即篩選出來。")
+    station_names = load_station_names(str(database_path))
+    origin_col, destination_col, navigation_col = st.columns([1, 1, 0.7])
     with origin_col:
-        origin_stop = station_search_column(
-            str(database_path), title="起點站牌", query_key="origin_query",
-            choice_key="origin_choice",
-        )
+        origin_stop = station_search(station_names, label="起點站牌", key="origin_stop")
     with destination_col:
-        destination_stop = station_search_column(
-            str(database_path), title="終點站牌", query_key="destination_query",
-            choice_key="destination_choice",
+        destination_stop = station_search(
+            station_names, label="終點站牌", key="destination_stop",
+        )
+    with navigation_col:
+        st.write("")
+        st.button(
+            "開始導航",
+            disabled=True,
+            use_container_width=True,
+            help="導航功能尚未接上路線規劃，暫時無法使用。",
         )
     if origin_stop and destination_stop:
         st.info(f"已選擇：{origin_stop} → {destination_stop}。")

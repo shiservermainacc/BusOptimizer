@@ -332,6 +332,17 @@ class BusRepository:
             """).fetchall()
         return [dict(row) for row in rows]
 
+    def stop_names(self) -> list[str]:
+        """Return distinct local stop names, including stops without coordinates."""
+        with self._connection() as conn:
+            rows = conn.execute("""
+                SELECT DISTINCT name_zh
+                FROM stops
+                WHERE TRIM(COALESCE(name_zh, '')) <> ''
+                ORDER BY name_zh
+            """).fetchall()
+        return [str(row["name_zh"]) for row in rows]
+
     def route_directions(self, route_name: str) -> list[dict[str, Any]]:
         with self._connection() as conn:
             patterns = conn.execute("""

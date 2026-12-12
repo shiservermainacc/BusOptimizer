@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 
 [project.optional-dependencies]
 ui = [
-    "streamlit>=1.35",
+    "streamlit>=1.56",
     "folium>=0.17",
 ]
 

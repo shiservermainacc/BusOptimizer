@@ -1116,7 +1116,7 @@ def main() -> int:
         return run_plan(args.query)
     if args.command == "live":
         if len(args.query) != 2:
-            parser.error('live 需要起點與終點站名，例如：live "捷運永春站(忠孝)" "臺灣科技大學"')
+            parser.error('live 需要起點與終點站名，例如：live "起點站牌" "終點站牌"')
         if args.at:
             parser.error("live 使用即時 ETA，出發時間固定為現在，不接受 --at。")
         if args.direction:
@@ -1134,7 +1134,7 @@ def main() -> int:
         return run_wait_estimate(args.query[0], args.at)
     if args.command == "eta":
         if len(args.query) < 2:
-            parser.error('eta 需要站牌名稱及至少一條路線，例如：eta "捷運永春站(忠孝)" 284 611')
+            parser.error('eta 需要站牌名稱及至少一條路線，例如：eta "站牌名稱" 284 611')
         if args.at:
             parser.error("eta 使用目前的即時 ETA，不接受 --at。")
         return run_live_eta(args.query[0], args.query[1:],
