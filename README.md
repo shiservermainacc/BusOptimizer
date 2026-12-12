@@ -1,6 +1,6 @@
 # Bus Journey Optimizer (MVP)
 
-本地終端機版台北公車規劃器。第一階段先驗證 TDX 資料可用性，並以可重現的測試資料驗證「轉乘趕不上就改搭下一班」的時間相依搜尋。
+本地執行的台北公車規劃器，包含 CLI 與 Python 地圖前端。第一階段先驗證 TDX 資料可用性，並以可重現的測試資料驗證「轉乘趕不上就改搭下一班」的時間相依搜尋。
 
 ## 執行
 
@@ -25,6 +25,17 @@ python -m bus_optimizer demo
 python -m unittest discover -s tests -v
 ```
 
+## 地圖前端（第一階段）
+
+在專案根目錄安裝 UI 選用套件並啟動：
+
+```powershell
+python -m pip install -e ".[ui]"
+python -m streamlit run bus_optimizer/app.py
+```
+
+目前前端提供可拖曳、縮放的 OpenStreetMap 台北地圖，並從本機 SQLite 顯示有座標的站牌群集。地圖底圖需要網路；搜尋起訖站、live 方案卡片與點選路線高亮會在後續階段接上。
+
 `check` 會逐項檢查路線、路線站序、站牌、路線形狀、ETA、車輛動態與班表 API，輸出 HTTP 結果、筆數與欄位樣本。此檢查會向 TDX 發出請求；需先設定會員 API 憑證。憑證可放在未提交的本機 `.env` 或環境變數。
 
 Python 3.13+ 的預設 TLS 嚴格模式可能拒絕缺少 Subject Key Identifier 的舊式 CA 憑證鏈。本專案只關閉 `VERIFY_X509_STRICT` 以相容這類憑證，仍保留 CA 信任鏈驗證與主機名稱驗證；不使用 `verify=False`。
@@ -38,4 +49,4 @@ Python 3.13+ 的預設 TLS 嚴格模式可能拒絕缺少 Subject Key Identifier
 - `live` 只評分 `candidates` 生成且通過靜態時間門檻的路線組合；轉乘 ETA 不足時沿第二段同方向上游站投影車程。`plan` 只計算使用者指定的固定路線序列。
 - 行駛時間仍是座標距離估算，候車先用即時 ETA，錯過班車時只在有可用班距快取時推估下一班。
 - 若站點沒有正常 ETA、也沒有適用班距，`plan/live` 會標出缺資料的路線及站點，不會虛構總時間。
-- TDX 即時 API 目前透過 `check` 驗證，尚未引入地理編碼、地圖或前端。
+- 目前地圖前端只顯示本機站牌；起訖站搜尋、live 方案清單及路線高亮尚未加入。

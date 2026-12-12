@@ -308,6 +308,17 @@ class BusRepository:
             """, params).fetchall()
         return [dict(row) for row in rows]
 
+    def map_stops(self) -> list[dict[str, Any]]:
+        """Return all geocoded stops for the local stop map."""
+        with self._connection() as conn:
+            rows = conn.execute("""
+                SELECT stop_uid, name_zh, station_id, longitude, latitude
+                FROM stops
+                WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+                ORDER BY name_zh, stop_uid
+            """).fetchall()
+        return [dict(row) for row in rows]
+
     def route_directions(self, route_name: str) -> list[dict[str, Any]]:
         with self._connection() as conn:
             patterns = conn.execute("""

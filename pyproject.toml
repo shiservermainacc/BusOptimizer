@@ -4,5 +4,11 @@ version = "0.1.0"
 description = "A local Taipei bus journey planner MVP using TDX data"
 requires-python = ">=3.11"
 
+[project.optional-dependencies]
+ui = [
+    "streamlit>=1.35",
+    "folium>=0.17",
+]
+
 [tool.setuptools.packages.find]
 include = ["bus_optimizer*"]
