@@ -172,6 +172,7 @@ class LiveETA:
     estimate_seconds: int
     update_time: datetime
     plate_numb: str | None = None
+    projected_from_stop: str | None = None
 
 
 @dataclass(frozen=True)
@@ -219,7 +220,10 @@ def find_live_etas(rows: Iterable[dict], stop_uid: str, direction: int,
             continue
         arrival = updated + timedelta(seconds=estimate)
         plate = str(row.get("PlateNumb") or "")
-        matches[(plate, arrival)] = LiveETA(arrival, estimate, updated, plate or None)
+        projected_from = str(row.get("_ProjectedFromStop") or "")
+        matches[(plate, arrival)] = LiveETA(
+            arrival, estimate, updated, plate or None, projected_from or None,
+        )
     return sorted(matches.values(), key=lambda item: item.arrival_at)
 
 
@@ -265,7 +269,10 @@ def _wait_from_live_etas(etas: list[LiveETA], at: datetime,
         if allow_recent_arrival and missed == len(etas) and at - etas[-1].arrival_at <= timedelta(seconds=60):
             return 0, 0, 0, "live_eta_arriving", 0, etas[-1]
         seconds = max(0, round((chosen.arrival_at - at).total_seconds()))
-        source = "missed_then_live_eta" if missed else "live_eta"
+        if chosen.projected_from_stop:
+            source = "missed_then_upstream_projected_eta" if missed else "upstream_projected_eta"
+        else:
+            source = "missed_then_live_eta" if missed else "live_eta"
         return seconds, seconds, seconds, source, missed, chosen
     if allow_recent_arrival and etas and at - etas[-1].arrival_at <= timedelta(seconds=60):
         return 0, 0, 0, "live_eta_arriving", 0, etas[-1]

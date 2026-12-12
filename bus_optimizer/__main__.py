@@ -395,6 +395,8 @@ def _resolve_fixed_route_leg(repository: BusRepository, by_uid: dict[str, dict],
                     "alight_stop": last["stop_name"],
                     "alight_stop_uid": str(last["stop_uid"]),
                     "stops": end_index - start_index,
+                    "_pattern_stops": pattern["stops"],
+                    "_board_pattern_index": start_index,
                 }
                 options.append((ride_seconds is None, ride_seconds or 0, leg, ride_seconds))
     if not options:
@@ -405,6 +407,58 @@ def _resolve_fixed_route_leg(repository: BusRepository, by_uid: dict[str, dict],
     _, _, leg, ride_seconds = options[0]
     leg["estimated_ride_seconds"] = ride_seconds
     return leg, None
+
+
+def _search_upstream_eta(leg: dict, rows: list[dict], fetched_at: datetime,
+                         transfer_arrival: datetime, *,
+                         catch_buffer_seconds: int = 45) -> tuple[dict | None, list[dict]]:
+    """Project ETA rows from upstream stops to this leg's boarding stop."""
+    pattern_stops = leg.get("_pattern_stops") or []
+    board_index = int(leg.get("_board_pattern_index", 0))
+    checked: list[dict] = []
+    for index in range(board_index - 1, -1, -1):
+        stop = pattern_stops[index]
+        stop_uid = str(stop.get("stop_uid") or "")
+        stop_name = str(stop.get("stop_name") or stop_uid)
+        source_etas = find_live_etas(
+            rows, stop_uid, int(leg["direction"]), fetched_at,
+            route_uid=leg.get("route_uid"),
+        )
+        if not source_etas:
+            checked.append({"stop": stop_name, "etas": (), "reason": "no_valid_eta"})
+            continue
+        ride_seconds = _ride_seconds_for_pattern(
+            {"stops": pattern_stops}, index, board_index,
+        )
+        if ride_seconds is None:
+            checked.append({"stop": stop_name, "etas": tuple(source_etas),
+                            "reason": "missing_coordinates"})
+            continue
+        projections = [(eta, eta.arrival_at + timedelta(seconds=ride_seconds))
+                       for eta in source_etas]
+        eligible = [item for item in projections
+                    if item[1] >= transfer_arrival + timedelta(seconds=catch_buffer_seconds)]
+        checked.append({"stop": stop_name, "etas": tuple(source_etas),
+                        "ride_seconds": ride_seconds,
+                        "projected": tuple(projected for _, projected in projections),
+                        "reason": "projected"})
+        if eligible:
+            source_eta, projected = min(eligible, key=lambda item: item[1])
+            estimate = round((projected - fetched_at).total_seconds())
+            if estimate < 0:
+                continue
+            return {
+                "RouteUID": leg.get("route_uid"),
+                "RouteName": {"Zh_tw": leg["route_name"]},
+                "StopUID": leg["board_stop_uid"],
+                "Direction": leg["direction"],
+                "StopStatus": 0,
+                "EstimateTime": estimate,
+                "DataTime": fetched_at.isoformat(),
+                "_ProjectedFromStop": stop_name,
+                "_SourceEtaAt": source_eta.arrival_at.isoformat(),
+            }, checked
+    return None, checked
 
 
 def run_plan(route_plan: list[str]) -> int:
@@ -475,7 +529,7 @@ def run_plan(route_plan: list[str]) -> int:
     print(f"\u56fa\u5b9a\u8def\u7dda plan\uff1a{' \u2192 '.join(route_plan)}")
     print(f"\u51fa\u767c {start_at:%H:%M:%S}\uff1b\u56fa\u5b9a {len(legs)} \u6bb5\u516c\u8eca\uff0c\u4e0d\u6703\u66ff\u63db\u8def\u7dda\u3002")
     print(f"\u5373\u6642 ETA \u6279\u6b21\u8cc7\u6599 {len(rows)} \u7b46\uff1b\u6709\u6548\u4e0a\u8eca\u7ad9 ETA {sum(bool(x) for x in boarding_eta_lists)}/{len(legs)} \u6bb5\u3002")
-    print("ETA \u4f9d RouteUID\u3001StopUID \u3001Direction \u914d\u5c0d\uff1b\u4e00\u500b\u7ad9\u9ede\u6703\u5217\u51fa TDX \u56de\u50b3\u7684\u591a\u53f0\u8eca\u9810\u4f30\u3002")
+    print("ETA \u4f9d RouteUID\u3001StopUID\u3001Direction \u914d\u5c0d\uff1bTDX \u55ae\u7ad9\u8cc7\u6599\u53ef\u80fd\u53ea\u6709\u6700\u8fd1\u4e00\u73ed\uff0c\u8f49\u4e58\u6642\u6703\u6cbf\u540c\u65b9\u5411\u5f80\u4e0a\u6e38\u641c\u5c0b\u3002")
     for leg, arrivals in zip(legs, boarding_eta_lists):
         direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
         print(f"ETA {leg['board_stop']}\uff0f{leg['route_name']} {direction}\uff1a", end="")
@@ -495,6 +549,53 @@ def run_plan(route_plan: list[str]) -> int:
             f"{item.plate_numb or '\u8eca\u8f1b'} \u7d04 {item.arrival_at:%H:%M:%S}"
             for item in arrivals
         ))
+
+    upstream_sources: dict[int, dict] = {}
+    for index in range(1, len(legs)):
+        leg = legs[index]
+        prefix = evaluate_live_path(
+            legs[:index], rides[:index], walks[:index],
+            eta_by_route, schedules, start_at,
+        )
+        if prefix is None:
+            print(f"\u4e0a\u6e38 ETA \u641c\u5c0b\u7121\u6cd5\u9032\u884c\uff1a\u524d\u4e00\u6bb5\u884c\u7a0b\u5c1a\u7121\u6cd5\u63a8\u4f30\u5230\u7ad9\u6642\u9593\uff08{leg['route_name']}\uff0f{leg['board_stop']}\uff09")
+            continue
+        transfer_arrival = prefix.arrival_at + timedelta(seconds=walks[index])
+        snapshot = eta_by_route.get(leg["route_name"])
+        direct_etas = find_live_etas(
+            snapshot[0], leg["board_stop_uid"], leg["direction"], snapshot[1],
+            route_uid=leg.get("route_uid"),
+        ) if snapshot else []
+        if any(eta.arrival_at >= transfer_arrival for eta in direct_etas):
+            continue
+        if not snapshot:
+            print(f"\u4e0a\u6e38 ETA \u641c\u5c0b\u5931\u6557\uff1a{leg['route_name']}\uff0f{leg['board_stop']} \u6c92\u6709\u6b64\u8def\u7dda\u5feb\u7167\u3002")
+            continue
+        synthetic, checked = _search_upstream_eta(
+            leg, snapshot[0], snapshot[1], transfer_arrival,
+        )
+        direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
+        print(f"\u4e0a\u6e38 ETA \u641c\u5c0b\uff1a{leg['route_name']} {direction} \u2192 {leg['board_stop']}\uff1b"
+              f"\u9810\u8a08\u62b5\u9054\u8f49\u4e58\u7ad9 {transfer_arrival:%H:%M:%S}\uff1b"
+              f"\u6cbf\u7ad9\u5e8f\u5411\u4e0a\u6e38\u6aa2\u67e5 {len(checked)} \u7ad9\uff08\u540c\u4e00\u6b21 ETA \u6279\u6b21\uff09\u3002")
+        for item in checked:
+            if item["reason"] == "no_valid_eta":
+                print(f"  {item['stop']}\uff1a\u6c92\u6709\u72c0\u614b\u6b63\u5e38\u4e14\u65b0\u9bae\u7684 ETA\u3002")
+            elif item["reason"] == "missing_coordinates":
+                print(f"  {item['stop']}\uff1a\u6709 ETA\uff0c\u4f46\u7ad9\u724c\u5ea7\u6a19\u4e0d\u8db3\uff0c\u7121\u6cd5\u6295\u5c04\u81f3\u8f49\u4e58\u7ad9\u3002")
+            else:
+                for eta, projected in zip(item["etas"], item["projected"]):
+                    state = "\u53ef\u80fd\u8d95\u4e0a" if projected >= transfer_arrival + timedelta(seconds=45) else "\u6295\u5c04\u5f8c\u5df2\u665a\u65bc\u62b5\u9054"
+                    print(f"  {item['stop']}\uff1aETA {eta.arrival_at:%H:%M:%S} + \u4f30 {item['ride_seconds'] // 60}\u5206{item['ride_seconds'] % 60:02d}\u79d2"
+                          f" = {projected:%H:%M:%S}\uff08{state}\uff09")
+        if synthetic:
+            upstream_sources[index] = synthetic
+            print(f"  \u5df2\u63a1\u7528\u4e0a\u6e38\u7ad9 {synthetic['_ProjectedFromStop']} \u7684 ETA \u6295\u5c04\uff1a"
+                  f"{datetime.fromisoformat(synthetic['_SourceEtaAt']):%H:%M:%S} \u2192 \u8f49\u4e58\u7ad9"
+                  f" {transfer_arrival:%H:%M:%S} \u5f8c\uff0c\u53ef\u80fd\u73ed\u8eca {datetime.fromisoformat(synthetic['DataTime']) + timedelta(seconds=synthetic['EstimateTime']):%H:%M:%S}\u3002")
+            snapshot[0].append(synthetic)
+        elif checked:
+            print(f"  \u641c\u5b8c\u8def\u7dda\u8d77\u9ede\u65b9\u5411\u524d\u7684 {len(checked)} \u500b\u4e0a\u6e38\u7ad9\uff0c\u90fd\u6c92\u6709\u6295\u5c04\u5230\u7ad9\u6642\u4ecd\u53ef\u8d95\u4e0a\u7684 ETA\uff1b\u53ef\u80fd\u662f\u8eca\u9084\u6c92\u9032\u5165\u8cc7\u6599\u6db5\u84cb\u6216\u9019\u4e9b\u7ad9\u7121\u8eca\u56de\u5831\u3002")
 
     estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
     movement = sum(rides) + sum(walks)
