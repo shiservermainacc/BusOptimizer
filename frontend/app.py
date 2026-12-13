@@ -92,7 +92,7 @@ def parse_live_candidates(output: str) -> tuple[list[str], list[dict]]:
                 "route_chain": item["route_chain"],
                 "transfers": item["transfers"],
                 "movement": format_duration(item["movement_seconds"]),
-                "arrival": item["arrival"],
+                "arrival": item["arrival"].split("T", 1)[-1].split("+", 1)[0].removesuffix("Z") if item["arrival"] else None,
                 "total": format_duration(item["total_seconds"]) if item["total_seconds"] is not None else None,
                 "wait": format_duration(item["wait_seconds"]) if item["wait_seconds"] is not None else None,
                 "legs": item["legs"],
