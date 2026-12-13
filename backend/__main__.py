@@ -223,6 +223,12 @@ def _attach_candidate_route_patterns(repository: BusRepository, candidate: dict)
             board_index, _ = valid_indexes[0]
             leg["_pattern_stops"] = pattern["stops"]
             leg["_board_pattern_index"] = board_index
+            leg["_route_cycle_patterns"] = [
+                item for item in patterns_by_route[route]
+                if str(item.get("route_uid") or "") == str(pattern.get("route_uid") or "")
+                and str(item.get("subroute_id") or "") == str(pattern.get("subroute_id") or "")
+                and int(item["direction"]) in (0, 1)
+            ]
             break
     return prepared
 
@@ -462,8 +468,17 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
             if upstream.get("projected"):
                 source = upstream["projected"]
                 projected_at = datetime.fromisoformat(source["DataTime"]) + timedelta(seconds=source["EstimateTime"])
-                print(f"   \u8f49\u4e58\u4e0a\u6e38 ETA \u88dc\u4f30\uff1a{source['_ProjectedFromStop']} \u2192 {legs[1]['board_stop']}"
+                source_direction = "\u53bb\u7a0b" if source.get("_ProjectedFromDirection", legs[1]["direction"]) == 0 else "\u8fd4\u7a0b"
+                print(f"   \u8f49\u4e58\u4e0a\u6e38 ETA \u88dc\u4f30\uff1a{source['_ProjectedFromStop']} {source_direction} \u2192 {legs[1]['board_stop']}"
                       f"\uff1b\u6295\u5c04 {projected_at:%H:%M:%S}\uff1b\u641c\u67e5 {len(upstream['checked'])} \u7ad9")
+                checked_stops = upstream["checked"]
+                checked_preview = " \u2192 ".join(
+                    item["stop"] + (" (\u53bb\u7a0b)" if item.get("direction", legs[1]["direction"]) == 0 else " (\u8fd4\u7a0b)")
+                    for item in checked_stops[:5]
+                )
+                if len(checked_stops) > 5:
+                    checked_preview += f" \u2192 … ({len(checked_stops)} \u7ad9)"
+                print(f"      \u5411\u524d\u6aa2\u67e5\uff1a{checked_preview}")
             elif upstream.get("prefix_missing"):
                 print("   \u672a\u641c\u4e0a\u6e38 ETA\uff1a\u7b2c\u4e00\u6bb5\u884c\u7a0b\u7121\u6cd5\u63a8\u4f30\u5230\u7ad9\u6642\u9593\u3002")
             elif upstream.get("no_pattern"):
@@ -523,11 +538,19 @@ def _positions_for_requested_stop(repository: BusRepository, by_uid: dict[str, d
     return positions
 
 
-def _ride_seconds_for_pattern(pattern: dict, start_index: int, end_index: int) -> int | None:
+def _ride_seconds_for_pattern(pattern: dict, start_index: int, end_index: int,
+                              *, cyclic: bool = False) -> int | None:
     stops = pattern.get("stops", [])
+    if not stops or start_index == end_index:
+        return 0
     seconds = 0
-    for index in range(start_index, end_index):
-        first, second = stops[index], stops[index + 1]
+    if cyclic:
+        edge_count = (end_index - start_index) % len(stops)
+        edge_indexes = ((start_index + offset) % len(stops) for offset in range(edge_count))
+    else:
+        edge_indexes = range(start_index, end_index)
+    for index in edge_indexes:
+        first, second = stops[index], stops[(index + 1) % len(stops)]
         if None in (first.get("latitude"), first.get("longitude"),
                     second.get("latitude"), second.get("longitude")):
             return None
@@ -535,6 +558,30 @@ def _ride_seconds_for_pattern(pattern: dict, start_index: int, end_index: int) -
                                second["latitude"], second["longitude"])
         seconds += max(30, round(distance * 1.35 / (16_000 / 3_600)) + 15)
     return seconds
+
+
+def _route_cycle_for_leg(leg: dict) -> tuple[list[tuple[dict, int]], int]:
+    """Join the paired directions into one vehicle cycle and locate the board stop."""
+    patterns = leg.get("_route_cycle_patterns") or []
+    board_uid = str(leg.get("board_stop_uid") or "")
+    direction = int(leg.get("direction", 0))
+    current = next((pattern for pattern in patterns
+                    if int(pattern.get("direction", -1)) == direction
+                    and any(str(stop.get("stop_uid") or "") == board_uid
+                            for stop in pattern.get("stops", []))), None)
+    if current is None:
+        patterns = [{"direction": direction, "stops": leg.get("_pattern_stops") or []}]
+        current = patterns[0]
+    opposite = next((pattern for pattern in patterns
+                     if pattern is not current
+                     and int(pattern.get("direction", -1)) != direction), None)
+    ordered_patterns = [current] + ([opposite] if opposite else [])
+    cycle = [(stop, int(pattern["direction"]))
+             for pattern in ordered_patterns for stop in pattern.get("stops", [])]
+    board_index = next((index for index, (stop, stop_direction) in enumerate(cycle)
+                        if stop_direction == direction
+                        and str(stop.get("stop_uid") or "") == board_uid), 0)
+    return cycle, board_index
 
 
 def _resolve_fixed_route_leg(repository: BusRepository, by_uid: dict[str, dict],
@@ -566,6 +613,12 @@ def _resolve_fixed_route_leg(repository: BusRepository, by_uid: dict[str, dict],
                     "stops": end_index - start_index,
                     "_pattern_stops": pattern["stops"],
                     "_board_pattern_index": start_index,
+                    "_route_cycle_patterns": [
+                        item for item in patterns
+                        if str(item.get("route_uid") or "") == str(pattern.get("route_uid") or "")
+                        and str(item.get("subroute_id") or "") == str(pattern.get("subroute_id") or "")
+                        and int(item["direction"]) in (0, 1)
+                    ],
                 }
                 options.append((ride_seconds is None, ride_seconds or 0, leg, ride_seconds))
     if not options:
@@ -582,33 +635,41 @@ def _search_upstream_eta(leg: dict, rows: list[dict], fetched_at: datetime,
                          transfer_arrival: datetime, *,
                          catch_buffer_seconds: int = 45) -> tuple[dict | None, list[dict]]:
     """Project ETA rows from upstream stops to this leg's boarding stop."""
-    pattern_stops = leg.get("_pattern_stops") or []
-    board_index = int(leg.get("_board_pattern_index", 0))
+    cycle, board_index = _route_cycle_for_leg(leg)
+    cycle_stops = [stop for stop, _ in cycle]
     checked: list[dict] = []
-    for index in range(board_index - 1, -1, -1):
-        stop = pattern_stops[index]
+    stop_count = len(cycle)
+    # Walk backward through this direction and its paired direction, wrapping
+    # at the route terminals. This still uses one citywide ETA snapshot.
+    for distance in range(1, stop_count):
+        index = (board_index - distance) % stop_count
+        stop, stop_direction = cycle[index]
         stop_uid = str(stop.get("stop_uid") or "")
         stop_name = str(stop.get("stop_name") or stop_uid)
         source_etas = find_live_etas(
-            rows, stop_uid, int(leg["direction"]), fetched_at,
+            rows, stop_uid, stop_direction, fetched_at,
             route_uid=leg.get("route_uid"),
         )
         if not source_etas:
-            checked.append({"stop": stop_name, "etas": (), "reason": "no_valid_eta"})
+            checked.append({"stop": stop_name, "direction": stop_direction,
+                            "etas": (), "reason": "no_valid_eta"})
             continue
         ride_seconds = _ride_seconds_for_pattern(
-            {"stops": pattern_stops}, index, board_index,
+            {"stops": cycle_stops}, index, board_index, cyclic=True,
         )
         if ride_seconds is None:
-            checked.append({"stop": stop_name, "etas": tuple(source_etas),
+            checked.append({"stop": stop_name, "direction": stop_direction,
+                            "etas": tuple(source_etas),
                             "reason": "missing_coordinates"})
             continue
         projections = [(eta, eta.arrival_at + timedelta(seconds=ride_seconds))
                        for eta in source_etas]
         eligible = [item for item in projections
                     if item[1] >= transfer_arrival + timedelta(seconds=catch_buffer_seconds)]
-        checked.append({"stop": stop_name, "etas": tuple(source_etas),
+        checked.append({"stop": stop_name, "direction": stop_direction,
+                        "etas": tuple(source_etas),
                         "ride_seconds": ride_seconds,
+                        "wrapped": index > board_index,
                         "projected": tuple(projected for _, projected in projections),
                         "reason": "projected"})
         if eligible:
@@ -625,6 +686,7 @@ def _search_upstream_eta(leg: dict, rows: list[dict], fetched_at: datetime,
                 "EstimateTime": estimate,
                 "DataTime": fetched_at.isoformat(),
                 "_ProjectedFromStop": stop_name,
+                "_ProjectedFromDirection": stop_direction,
                 "_SourceEtaAt": source_eta.arrival_at.isoformat(),
             }, checked
     return None, checked
@@ -744,19 +806,23 @@ def run_plan(route_plan: list[str]) -> int:
             leg, snapshot[0], snapshot[1], transfer_arrival,
         )
         direction = "\u53bb\u7a0b" if leg["direction"] == 0 else "\u8fd4\u7a0b"
+        cycle_count = len(_route_cycle_for_leg(leg)[0])
         print(f"\u4e0a\u6e38 ETA \u641c\u5c0b\uff1a{leg['route_name']} {direction} \u2192 {leg['board_stop']}\uff1b"
               f"\u9810\u8a08\u62b5\u9054\u8f49\u4e58\u7ad9 {transfer_arrival:%H:%M:%S}\uff1b"
-              f"\u6cbf\u7ad9\u5e8f\u5411\u4e0a\u6e38\u6aa2\u67e5 {len(checked)} \u7ad9\uff08\u540c\u4e00\u6b21 ETA \u6279\u6b21\uff09\u3002")
+              f"\u6cbf\u516c\u8eca\u5b8c\u6574\u8def\u7dda\u5faa\u74b0\u6aa2\u67e5 {len(checked)}/{max(0, cycle_count - 1)} \u7ad9\uff08\u542b\u53bb\u8fd4\u7a0b\uff1b\u540c\u4e00\u6b21 ETA \u6279\u6b21\uff09\u3002")
         for item in checked:
+            checked_direction = "\u53bb\u7a0b" if item.get("direction", leg["direction"]) == 0 else "\u8fd4\u7a0b"
+            stop_label = f"{item['stop']} {checked_direction}"
             if item["reason"] == "no_valid_eta":
-                print(f"  {item['stop']}\uff1a\u6c92\u6709\u72c0\u614b\u6b63\u5e38\u4e14\u65b0\u9bae\u7684 ETA\u3002")
+                print(f"  {stop_label}\uff1a\u6c92\u6709\u72c0\u614b\u6b63\u5e38\u4e14\u65b0\u9bae\u7684 ETA\u3002")
             elif item["reason"] == "missing_coordinates":
-                print(f"  {item['stop']}\uff1a\u6709 ETA\uff0c\u4f46\u7ad9\u724c\u5ea7\u6a19\u4e0d\u8db3\uff0c\u7121\u6cd5\u6295\u5c04\u81f3\u8f49\u4e58\u7ad9\u3002")
+                print(f"  {stop_label}\uff1a\u6709 ETA\uff0c\u4f46\u7ad9\u724c\u5ea7\u6a19\u4e0d\u8db3\uff0c\u7121\u6cd5\u6295\u5c04\u81f3\u8f49\u4e58\u7ad9\u3002")
             else:
                 for eta, projected in zip(item["etas"], item["projected"]):
                     state = "\u53ef\u80fd\u8d95\u4e0a" if projected >= transfer_arrival + timedelta(seconds=45) else "\u6295\u5c04\u5f8c\u5df2\u665a\u65bc\u62b5\u9054"
-                    print(f"  {item['stop']}\uff1aETA {eta.arrival_at:%H:%M:%S} + \u4f30 {item['ride_seconds'] // 60}\u5206{item['ride_seconds'] % 60:02d}\u79d2"
-                          f" = {projected:%H:%M:%S}\uff08{state}\uff09")
+                    wrap_note = "\uff1b\u5df2\u7e5e\u904e\u8def\u7dda\u7d42\u9ede" if item.get("wrapped") else ""
+                    print(f"  {stop_label}\uff1aETA {eta.arrival_at:%H:%M:%S} + \u4f30 {item['ride_seconds'] // 60}\u5206{item['ride_seconds'] % 60:02d}\u79d2"
+                          f" = {projected:%H:%M:%S}\uff08{state}{wrap_note}\uff09")
         if synthetic:
             upstream_sources[index] = synthetic
             print(f"  \u5df2\u63a1\u7528\u4e0a\u6e38\u7ad9 {synthetic['_ProjectedFromStop']} \u7684 ETA \u6295\u5c04\uff1a"
@@ -764,7 +830,7 @@ def run_plan(route_plan: list[str]) -> int:
                   f" {transfer_arrival:%H:%M:%S} \u5f8c\uff0c\u53ef\u80fd\u73ed\u8eca {datetime.fromisoformat(synthetic['DataTime']) + timedelta(seconds=synthetic['EstimateTime']):%H:%M:%S}\u3002")
             snapshot[0].append(synthetic)
         elif checked:
-            print(f"  \u641c\u5b8c\u8def\u7dda\u8d77\u9ede\u65b9\u5411\u524d\u7684 {len(checked)} \u500b\u4e0a\u6e38\u7ad9\uff0c\u90fd\u6c92\u6709\u6295\u5c04\u5230\u7ad9\u6642\u4ecd\u53ef\u8d95\u4e0a\u7684 ETA\uff1b\u53ef\u80fd\u662f\u8eca\u9084\u6c92\u9032\u5165\u8cc7\u6599\u6db5\u84cb\u6216\u9019\u4e9b\u7ad9\u7121\u8eca\u56de\u5831\u3002")
+            print(f"  \u5df2\u5faa\u74b0\u641c\u5c0b\u5b8c\u6574\u65b9\u5411\u7ad9\u5e8f\uff08{len(checked)} \u500b\u4e0a\u6e38\u7ad9\uff09\uff0c\u4ecd\u7121\u53ef\u8d95\u4e0a ETA\uff1b\u53ef\u80fd\u662f\u524d\u65b9\u7121\u8eca\u56de\u5831\u6216 TDX \u5c1a\u672a\u63d0\u4f9b\u8cc7\u6599\u3002")
 
     estimate = evaluate_live_path(legs, rides, walks, eta_by_route, schedules, start_at)
     movement = sum(rides) + sum(walks)

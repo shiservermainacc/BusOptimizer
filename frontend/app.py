@@ -299,6 +299,7 @@ def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = N
     ).add_to(map_view)
     highlighted_layer = folium.FeatureGroup(name="所選方案經過站牌", show=True)
     highlighted_layer.add_to(map_view)
+    folium.map.CustomPane("selectedRouteStops", z_index=720, pointer_events=False).add_to(map_view)
     highlighted_stop_uids = highlighted_stop_uids or set()
     locations = []
     for stop in stops:
@@ -314,12 +315,23 @@ def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = N
         if source_uids & highlighted_stop_uids:
             folium.CircleMarker(
                 location=location,
-                radius=10,
-                color="#ff3b30",
+                pane="selectedRouteStops",
+                radius=9,
+                color="#ffffff",
                 weight=4,
                 fill=True,
-                fill_color="#ffd60a",
-                fill_opacity=0.95,
+                fill_color="#ffffff",
+                fill_opacity=1,
+            ).add_to(highlighted_layer)
+            folium.CircleMarker(
+                location=location,
+                pane="selectedRouteStops",
+                radius=5,
+                color="#075985",
+                weight=2,
+                fill=True,
+                fill_color="#06b6d4",
+                fill_opacity=1,
                 tooltip=f"方案經過：{stop_name}",
             ).add_to(highlighted_layer)
     if locations:
