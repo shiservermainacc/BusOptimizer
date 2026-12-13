@@ -241,7 +241,10 @@ def journey_search_panel(station_names: list[str]) -> None:
                 station_names, label="終點站牌", key="destination_stop",
             )
         with navigation_col:
-            st.markdown("**導航**")
+            st.markdown(
+                '<div aria-hidden="true" style="height: 32px"></div>',
+                unsafe_allow_html=True,
+            )
             navigation_clicked = st.form_submit_button(
                 "開始導航",
                 type="primary",
