@@ -1,8 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "bus-journey-optimizer"
 version = "0.1.0"
 description = "A local Taipei bus journey planner MVP using TDX data"
 requires-python = ">=3.11"
+readme = "README.md"
 
 [project.optional-dependencies]
 ui = [
