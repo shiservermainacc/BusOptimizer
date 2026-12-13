@@ -17,7 +17,7 @@ import sys
 import folium
 import streamlit as st
 from folium.plugins import MarkerCluster
-from streamlit.components.v1 import html
+from streamlit_folium import st_folium
 
 from backend.repository import DEFAULT_DB_PATH, BusRepository
 
@@ -196,8 +196,6 @@ def render_candidate_card(candidate: dict) -> None:
             st.session_state["selected_live_candidate"] = number
             st.session_state["selected_live_path_stop_uids"] = candidate.get("path_stop_uids", [])
             st.rerun()
-        if selected:
-            st.success("已選取此方案")
 
 
 def render_live_result(exit_code: int, output: str) -> None:
@@ -229,11 +227,6 @@ def render_live_result(exit_code: int, output: str) -> None:
                 for column, candidate in zip(columns, remaining[offset:offset + 3]):
                     with column:
                         render_candidate_card(candidate)
-
-    selected = st.session_state.get("selected_live_candidate")
-    if selected is not None:
-        st.info(f"已選擇方案 {selected}；下一步可接上地圖高亮與完整搭乘步驟。")
-
 
 @st.fragment
 def journey_search_panel(station_names: list[str]) -> None:
@@ -281,7 +274,7 @@ def journey_search_panel(station_names: list[str]) -> None:
         )
 
 
-def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = None) -> folium.Map:
+def build_stop_map(stops: list[dict]) -> folium.Map:
     """Build a whole-Taipei OSM map with clustered stop markers."""
     map_view = folium.Map(
         location=TAIPEI_CENTER,
@@ -297,10 +290,7 @@ def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = N
         maxClusterRadius=38,
         show=True,
     ).add_to(map_view)
-    highlighted_layer = folium.FeatureGroup(name="所選方案經過站牌", show=True)
-    highlighted_layer.add_to(map_view)
     folium.map.CustomPane("selectedRouteStops", z_index=720, pointer_events=False).add_to(map_view)
-    highlighted_stop_uids = highlighted_stop_uids or set()
     locations = []
     for stop in stops:
         if stop.get("latitude") is None or stop.get("longitude") is None:
@@ -311,29 +301,6 @@ def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = N
         marker = folium.Marker(location=location, tooltip=stop_name)
         folium.Popup(stop_name, max_width=260).add_to(marker)
         marker.add_to(station_cluster)
-        source_uids = set(str(stop.get("source_stop_uids") or stop.get("stop_uid") or "").split(","))
-        if source_uids & highlighted_stop_uids:
-            folium.CircleMarker(
-                location=location,
-                pane="selectedRouteStops",
-                radius=9,
-                color="#ffffff",
-                weight=4,
-                fill=True,
-                fill_color="#ffffff",
-                fill_opacity=1,
-            ).add_to(highlighted_layer)
-            folium.CircleMarker(
-                location=location,
-                pane="selectedRouteStops",
-                radius=5,
-                color="#075985",
-                weight=2,
-                fill=True,
-                fill_color="#06b6d4",
-                fill_opacity=1,
-                tooltip=f"方案經過：{stop_name}",
-            ).add_to(highlighted_layer)
     if locations:
         south = min(point[0] for point in locations)
         north = max(point[0] for point in locations)
@@ -344,10 +311,44 @@ def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = N
     return map_view
 
 
+def build_highlight_layer(stops: list[dict], selected_stop_uids: set[str]) -> folium.FeatureGroup:
+    """Build only the dynamic overlay so st_folium can update it in place."""
+    layer = folium.FeatureGroup(name="所選行程站牌", show=True)
+    for stop in stops:
+        if stop.get("latitude") is None or stop.get("longitude") is None:
+            continue
+        source_uids = set(str(stop.get("source_stop_uids") or stop.get("stop_uid") or "").split(","))
+        if not source_uids.intersection(selected_stop_uids):
+            continue
+        location = [float(stop["latitude"]), float(stop["longitude"])]
+        stop_name = str(stop.get("name_zh") or "公車站牌")
+        folium.CircleMarker(
+            location=location,
+            pane="selectedRouteStops",
+            radius=9,
+            color="#ffffff",
+            weight=4,
+            fill=True,
+            fill_color="#ffffff",
+            fill_opacity=1,
+        ).add_to(layer)
+        folium.CircleMarker(
+            location=location,
+            pane="selectedRouteStops",
+            radius=5,
+            color="#075985",
+            weight=2,
+            fill=True,
+            fill_color="#06b6d4",
+            fill_opacity=1,
+            tooltip=f"方案經過：{stop_name}",
+        ).add_to(layer)
+    return layer
+
+
 def main() -> None:
     st.set_page_config(page_title="Bus Journey Optimizer", layout="wide")
     st.title("Bus Journey Optimizer")
-    st.caption("臺北市公車站牌地圖｜可拖曳、縮放；站牌以群集標記呈現。")
 
     database_path = Path(DEFAULT_DB_PATH)
     if not database_path.exists():
@@ -366,19 +367,22 @@ def main() -> None:
         return
 
     metric_col, sync_col = st.columns([1, 3])
-    linked_stop_records = sum(int(stop.get("source_record_count") or 1) for stop in stops)
     metric_col.metric("\u5be6\u969b\u7ad9\u724c\u4f4d\u7f6e", f"{len(stops):,}")
     sync_col.caption(f"靜態資料最後同步（UTC）：{last_sync}")
-    st.caption(f"\u5df2\u5c07 {linked_stop_records:,} \u7b46\u8def\u7dda\u7ad9\u724c\u8cc7\u6599\u4f9d\u7ad9\u4f4d\u8207\u5ea7\u6a19\u5408\u4f75\uff1b\u5730\u5716\u7fa4\u96c6\u6578\u4ee3\u8868\u9644\u8fd1\u4e0d\u540c\u7ad9\u4f4d\u6578\u3002")
 
     station_names = load_station_names(str(database_path))
     journey_search_panel(station_names)
     selected_uids = set(st.session_state.get("selected_live_path_stop_uids", []))
-    map_view = build_stop_map(stops, selected_uids)
-    html(map_view.get_root().render(), height=MAP_HEIGHT, scrolling=False)
-    st.caption("底圖由 OpenStreetMap 提供，需要網路連線；站牌座標取自本機 SQLite。")
-    if selected_uids:
-        st.caption("紅黃圓圈標示所選方案經過的站牌；目前只高亮站牌，尚未繪製公車路線線形。")
+    map_view = build_stop_map(stops)
+    highlighted_layer = build_highlight_layer(stops, selected_uids)
+    st_folium(
+        map_view,
+        key="taipei-bus-stop-map",
+        height=MAP_HEIGHT,
+        use_container_width=True,
+        returned_objects=[],
+        feature_group_to_add=highlighted_layer,
+    )
 
 
 if __name__ == "__main__":

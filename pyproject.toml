@@ -8,6 +8,7 @@ requires-python = ">=3.11"
 ui = [
     "streamlit>=1.56",
     "folium>=0.17",
+    "streamlit-folium>=0.28.1",
 ]
 
 [tool.setuptools.packages.find]
