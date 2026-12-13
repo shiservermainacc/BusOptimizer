@@ -6,7 +6,10 @@ Launch from the project root with:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import folium
 import streamlit as st
@@ -43,6 +46,36 @@ def station_search(station_names: list[str], *, label: str, key: str) -> str | N
         key=key,
         filter_mode="contains",
     )
+
+
+def run_live_command(origin: str, destination: str) -> tuple[int, str]:
+    """Run the existing backend live planner without duplicating its logic."""
+    project_root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    environment["PYTHONIOENCODING"] = "utf-8"
+    command = [
+        sys.executable, "-m", "backend", "live", origin, destination,
+        "--alternatives", "50",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            cwd=project_root,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "即時規劃逾時。請稍後再試；若 TDX 回覆 HTTP 429，請等待頻率限制解除。"
+    except OSError as exc:
+        return 1, f"無法啟動後端規劃器：{exc}"
+
+    output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
+    return result.returncode, output
 
 
 def build_stop_map(stops: list[dict]) -> folium.Map:
@@ -127,15 +160,28 @@ def main() -> None:
                 use_container_width=True,
             )
     if navigation_clicked:
-        if origin_stop and destination_stop:
-            st.info(f"已選擇：{origin_stop} → {destination_stop}。導航功能尚未接上。")
-        else:
+        st.session_state.pop("live_output", None)
+        st.session_state.pop("live_exit_code", None)
+        st.session_state.pop("live_query", None)
+        if not origin_stop or not destination_stop:
             st.warning("請先選擇起點與終點站牌。")
-    if origin_stop and destination_stop:
-        st.info(f"已選擇：{origin_stop} → {destination_stop}。")
+        else:
+            st.session_state["live_query"] = (origin_stop, destination_stop)
+            with st.spinner("正在查詢 TDX 即時 ETA 並計算候選路線…"):
+                exit_code, output = run_live_command(origin_stop, destination_stop)
+            st.session_state["live_exit_code"] = exit_code
+            st.session_state["live_output"] = output
 
     map_view = build_stop_map(stops)
     html(map_view.get_root().render(), height=MAP_HEIGHT, scrolling=False)
+    if st.session_state.get("live_output") is not None:
+        st.subheader("即時行程結果")
+        query = st.session_state.get("live_query")
+        if query:
+            st.caption(f"{query[0]} → {query[1]}")
+        if st.session_state.get("live_exit_code", 1) != 0:
+            st.error("這次規劃未能完整完成；下方會顯示後端回報的原因。")
+        st.code(st.session_state["live_output"], language=None)
     st.caption("底圖由 OpenStreetMap 提供，需要網路連線；站牌座標取自本機 SQLite。")
 
 
