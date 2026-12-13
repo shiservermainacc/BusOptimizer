@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import argparse
+import json
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -230,7 +231,8 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
              route_filter: list[str] | None = None,
              via_filter: list[str] | None = None,
              limit: int = 3,
-             complete_only: bool = False) -> int:
+             complete_only: bool = False,
+             json_output: bool = False) -> int:
     """Score candidates using one live ETA snapshot and static ride estimates."""
     repository = BusRepository()
     if not repository.search_stops(origin_query, limit=50):
@@ -399,6 +401,58 @@ def _run_candidate_live_plan(origin_query: str, destination_query: str, *,
             print("\u6c92\u6709\u5019\u9078\u80fd\u4f9d\u5373\u6642 ETA \u6216\u53ef\u7528\u73ed\u8ddd\u5b8c\u6574\u8a08\u7b97\u62b5\u9054\u6642\u9593\u3002")
             return 1
     shown = scored[:max(1, min(limit, 50))]
+    if json_output:
+        output_candidates = []
+        for index, (estimate, candidate, route_chain, rides, walks, missing, error,
+                    upstream, movement) in enumerate(shown, start=1):
+            legs_data = []
+            for leg_index, leg in enumerate(candidate["legs"]):
+                pattern = leg.get("_pattern_stops", [])
+                board_index = leg.get("_board_pattern_index", 0)
+                alight_index = next((i for i in range(board_index, len(pattern))
+                                     if pattern[i].get("stop_uid") == leg["alight_stop_uid"]), None)
+                segment = pattern[board_index:alight_index + 1] if alight_index is not None else []
+                detail = estimate.leg_details[leg_index] if estimate else {}
+                legs_data.append({
+                    "route": leg["route_name"],
+                    "direction": "去程" if leg["direction"] == 0 else "返程",
+                    "board_stop": leg["board_stop"],
+                    "alight_stop": leg["alight_stop"],
+                    "board_stop_uid": leg["board_stop_uid"],
+                    "alight_stop_uid": leg["alight_stop_uid"],
+                    "ride_seconds": rides[leg_index],
+                    "wait_seconds": detail.get("wait_expected_seconds"),
+                    "path_stops": [{
+                        "stop_uid": stop.get("stop_uid"),
+                        "name": stop.get("stop_name"),
+                        "latitude": stop.get("latitude"),
+                        "longitude": stop.get("longitude"),
+                    } for stop in segment],
+                })
+            elapsed = int((estimate.arrival_at - start_at).total_seconds()) if estimate else None
+            output_candidates.append({
+                "number": index,
+                "route_chain": route_chain,
+                "transfers": candidate["transfers"],
+                "movement_seconds": movement,
+                "arrival": estimate.arrival_at.isoformat() if estimate else None,
+                "total_seconds": elapsed,
+                "wait_seconds": estimate.wait_expected_seconds if estimate else None,
+                "legs": legs_data,
+                "missing": f"{missing[0]}／{missing[1]}" if missing else None,
+            })
+        result = {
+            "origin": origin_query,
+            "destination": destination_query,
+            "departure": start_at.isoformat(),
+            "candidate_count": len(candidates),
+            "retained_count": len(retained),
+            "eta_coverage": eta_coverage,
+            "boarding_point_count": len(boarding_points),
+            "candidates": output_candidates,
+        }
+        print("__BUS_OPTIMIZER_JSON__" + json.dumps(result, ensure_ascii=False))
+        return 0
     for index, (estimate, candidate, route_chain, rides, walks, missing, error,
                 upstream, movement) in enumerate(shown, start=1):
         legs = candidate["legs"]
@@ -945,11 +999,13 @@ def run_live_plan(origin_query: str, destination_query: str, *,
                  route_filter: list[str] | None = None,
                  via_filter: list[str] | None = None,
                  limit: int = 3,
-                 complete_only: bool = False) -> int:
+                 complete_only: bool = False,
+                 json_output: bool = False) -> int:
     return _run_candidate_live_plan(origin_query, destination_query,
                                     route_filter=route_filter,
                                     via_filter=via_filter, limit=limit,
-                                    complete_only=complete_only)
+                                    complete_only=complete_only,
+                                    json_output=json_output)
 
 
 def run_schedule(route_name: str, *, refresh: bool = False) -> int:
@@ -1081,6 +1137,7 @@ def main() -> int:
     parser.add_argument("--eta-only", "--complete-only", dest="complete_only",
                         action="store_true",
                         help="live 只顯示 ETA 或班距足以完整計算抵達時間的候選")
+    parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.command == "check":
         return run_check()
@@ -1123,7 +1180,7 @@ def main() -> int:
             parser.error("live 會依 candidates 每段路線的站序自動決定方向，不接受 --direction。")
         return run_live_plan(args.query[0], args.query[1], route_filter=args.route_filter,
                              via_filter=args.via_filter, limit=args.alternatives,
-                             complete_only=args.complete_only)
+                             complete_only=args.complete_only, json_output=args.json)
     if args.command == "schedule":
         if len(args.query) != 1:
             parser.error("schedule 需要一個路線名稱或路線編號，例如：schedule 284")

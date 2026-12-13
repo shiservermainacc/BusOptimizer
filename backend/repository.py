@@ -318,6 +318,7 @@ class BusRepository:
         with self._connection() as conn:
             rows = conn.execute("""
                 SELECT MIN(stop_uid) AS stop_uid,
+                       GROUP_CONCAT(stop_uid, ',') AS source_stop_uids,
                        MIN(name_zh) AS name_zh,
                        MIN(station_id) AS station_id,
                        ROUND(AVG(longitude), 6) AS longitude,

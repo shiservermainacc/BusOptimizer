@@ -7,6 +7,7 @@ Launch from the project root with:
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -56,7 +57,7 @@ def run_live_command(origin: str, destination: str) -> tuple[int, str]:
     environment["PYTHONIOENCODING"] = "utf-8"
     command = [
         sys.executable, "-m", "backend", "live", origin, destination,
-        "--alternatives", "50",
+        "--alternatives", "50", "--json",
     ]
     try:
         result = subprocess.run(
@@ -81,6 +82,28 @@ def run_live_command(origin: str, destination: str) -> tuple[int, str]:
 
 def parse_live_candidates(output: str) -> tuple[list[str], list[dict]]:
     """Extract compact candidate summaries from the existing live CLI output."""
+    marker = "__BUS_OPTIMIZER_JSON__"
+    if marker in output:
+        payload = json.loads(output.split(marker, 1)[1].strip())
+        candidates = []
+        for item in payload.get("candidates", []):
+            candidates.append({
+                "number": item["number"],
+                "route_chain": item["route_chain"],
+                "transfers": item["transfers"],
+                "movement": format_duration(item["movement_seconds"]),
+                "arrival": item["arrival"],
+                "total": format_duration(item["total_seconds"]) if item["total_seconds"] is not None else None,
+                "wait": format_duration(item["wait_seconds"]) if item["wait_seconds"] is not None else None,
+                "legs": item["legs"],
+                "details": [],
+                "path_stop_uids": list(dict.fromkeys(
+                    stop["stop_uid"]
+                    for leg in item["legs"] for stop in leg.get("path_stops", [])
+                    if stop.get("stop_uid")
+                )),
+            })
+        return [f"ETA 覆蓋 {payload['eta_coverage']}/{payload['boarding_point_count']} 個上車站"], candidates
     lines = output.splitlines()
     heading_pattern = re.compile(
         r"^\s*(\d+)\.\s+(.+?)；轉乘\s+(\d+)\s+次；移動估算\s+(.+)$"
@@ -138,6 +161,13 @@ def parse_live_candidates(output: str) -> tuple[list[str], list[dict]]:
     return summary, candidates
 
 
+def format_duration(seconds: int | None) -> str:
+    if seconds is None:
+        return ""
+    minutes, remaining = divmod(max(0, int(seconds)), 60)
+    return f"{minutes} 分 {remaining} 秒" if minutes else f"{remaining} 秒"
+
+
 def render_candidate_card(candidate: dict) -> None:
     number = candidate["number"]
     selected = st.session_state.get("selected_live_candidate") == number
@@ -151,7 +181,11 @@ def render_candidate_card(candidate: dict) -> None:
             st.markdown(f"**移動估算下限 {candidate['movement']}**")
             st.caption("候車資料不足，無法估計抵達時間")
         for leg in candidate["legs"]:
-            st.caption(f"{leg['route']} {leg['direction']} · 等 {leg['wait']} · 搭 {leg['ride']}")
+            if "route" in leg:
+                st.caption(f"{leg['route']} {leg['direction']} · 等 {leg['wait']} · 搭 {leg['ride']}")
+            else:
+                wait = format_duration(leg.get("wait_seconds")) if leg.get("wait_seconds") is not None else "候車未知"
+                st.caption(f"{leg['route']} {leg['direction']} · 等 {wait} · 搭 {format_duration(leg['ride_seconds'])}")
         if candidate["details"]:
             with st.expander("轉乘與 ETA 細節"):
                 st.text("\n".join(candidate["details"]))
@@ -159,7 +193,8 @@ def render_candidate_card(candidate: dict) -> None:
                      key=f"select-live-candidate-{number}",
                      use_container_width=True):
             st.session_state["selected_live_candidate"] = number
-            selected = True
+            st.session_state["selected_live_path_stop_uids"] = candidate.get("path_stop_uids", [])
+            st.rerun()
         if selected:
             st.success("已選取此方案")
 
@@ -221,6 +256,7 @@ def journey_search_panel(station_names: list[str]) -> None:
 
     if navigation_clicked:
         st.session_state.pop("selected_live_candidate", None)
+        st.session_state.pop("selected_live_path_stop_uids", None)
         st.session_state.pop("live_output", None)
         st.session_state.pop("live_exit_code", None)
         st.session_state.pop("live_query", None)
@@ -244,7 +280,7 @@ def journey_search_panel(station_names: list[str]) -> None:
         )
 
 
-def build_stop_map(stops: list[dict]) -> folium.Map:
+def build_stop_map(stops: list[dict], highlighted_stop_uids: set[str] | None = None) -> folium.Map:
     """Build a whole-Taipei OSM map with clustered stop markers."""
     map_view = folium.Map(
         location=TAIPEI_CENTER,
@@ -260,6 +296,9 @@ def build_stop_map(stops: list[dict]) -> folium.Map:
         maxClusterRadius=38,
         show=True,
     ).add_to(map_view)
+    highlighted_layer = folium.FeatureGroup(name="所選方案經過站牌", show=True)
+    highlighted_layer.add_to(map_view)
+    highlighted_stop_uids = highlighted_stop_uids or set()
     locations = []
     for stop in stops:
         if stop.get("latitude") is None or stop.get("longitude") is None:
@@ -270,6 +309,18 @@ def build_stop_map(stops: list[dict]) -> folium.Map:
         marker = folium.Marker(location=location, tooltip=stop_name)
         folium.Popup(stop_name, max_width=260).add_to(marker)
         marker.add_to(station_cluster)
+        source_uids = set(str(stop.get("source_stop_uids") or stop.get("stop_uid") or "").split(","))
+        if source_uids & highlighted_stop_uids:
+            folium.CircleMarker(
+                location=location,
+                radius=10,
+                color="#ff3b30",
+                weight=4,
+                fill=True,
+                fill_color="#ffd60a",
+                fill_opacity=0.95,
+                tooltip=f"方案經過：{stop_name}",
+            ).add_to(highlighted_layer)
     if locations:
         south = min(point[0] for point in locations)
         north = max(point[0] for point in locations)
@@ -309,9 +360,12 @@ def main() -> None:
 
     station_names = load_station_names(str(database_path))
     journey_search_panel(station_names)
-    map_view = build_stop_map(stops)
+    selected_uids = set(st.session_state.get("selected_live_path_stop_uids", []))
+    map_view = build_stop_map(stops, selected_uids)
     html(map_view.get_root().render(), height=MAP_HEIGHT, scrolling=False)
     st.caption("底圖由 OpenStreetMap 提供，需要網路連線；站牌座標取自本機 SQLite。")
+    if selected_uids:
+        st.caption("紅黃圓圈標示所選方案經過的站牌；目前只高亮站牌，尚未繪製公車路線線形。")
 
 
 if __name__ == "__main__":
