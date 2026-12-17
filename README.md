@@ -1,5 +1,6 @@
 # Bus Journey Optimizer
 
+此專案上課報告製作
 本機執行的台北市公車規劃器，使用 TDX 公車資料、本機 SQLite、Python CLI 與 Streamlit 地圖介面。`plan` 用來嚴格評估指定的公車走法；`live` 則比較靜態候選並以即時 ETA 預估抵達時間。
 
 ## 環境設定
